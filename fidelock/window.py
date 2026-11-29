@@ -13,6 +13,17 @@ server, with these rules:
 import os
 import sys
 
+# Render without the GPU. With some drivers (for example NVIDIA on Wayland) Qt
+# WebEngine's GPU path shows only a black window. Software rendering works on every
+# system, is plenty fast for a wallet, and keeps the graphics driver out of the
+# wallet window. This must be set before Qt WebEngine starts. FIDELOCK_GPU=1 opts out.
+if not os.environ.get("FIDELOCK_GPU"):
+    _flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    for _f in ("--disable-gpu", "--disable-gpu-compositing"):
+        if _f not in _flags.split():
+            _flags = (_flags + " " + _f).strip()
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags
+
 
 def available():
     try:

@@ -13,6 +13,10 @@
 * The app now says which one you are using: *Web app · saved only in this browser*, or
   *Desktop app · saved in your Fidelock folder*.
 * `fidelock gui --browser` opens a browser window instead of the native window.
+* Fixed: the native window could show only a black screen with some graphics drivers
+  (for example NVIDIA on Wayland). It now renders without the GPU, which works everywhere.
+  Set `FIDELOCK_GPU=1` to use the GPU anyway.
+* The scrollbar follows the light or dark theme.
 * More Chromium-based browsers are recognised for the browser window (Helium, Thorium,
   Ungoogled Chromium, Opera).
 
