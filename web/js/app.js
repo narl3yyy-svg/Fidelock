@@ -14,7 +14,7 @@ import { NwcClient, parseNwcUri } from './core/nwc.js';
 import { decodeInvoice, looksLikeInvoice, looksLikeLightningAddress, invoiceFromLightningAddress, stripScheme } from './core/lightning.js';
 import { qrSvg } from './core/qr.js';
 
-export const VERSION = '1.0.1';
+export const VERSION = '1.0.2';
 
 const app = document.getElementById('app');
 const store = openStore();

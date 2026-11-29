@@ -1,6 +1,6 @@
 // Offline support: keeps a copy of the app so it opens without a connection and
 // cannot be swapped out mid-session. Never caches blockchain or Lightning traffic.
-const CACHE = 'fidelock-1.0.1';
+const CACHE = 'fidelock-1.0.2';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.webmanifest',
   'js/app.js', 'js/ui.js', 'js/storage.js',
