@@ -1,6 +1,8 @@
 #!/bin/sh
 # Fidelock installer for Linux. No root, no downloads, no third-party packages.
 #   ./install.sh            install or upgrade for this user
+# Installs the desktop app and the fidelock command. (For the web app with nothing
+# installed, use ./run.sh instead.)
 # Installs:  ~/.local/lib/fidelock      program files
 #            ~/.local/bin/fidelock      command
 #            ~/.local/share/applications/fidelock.desktop   app menu entry
@@ -42,6 +44,7 @@ STAGE="$LIB.new.$$"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -R "$SRC/fidelock" "$SRC/web" "$STAGE/"
+rm -f "$STAGE/fidelock/webapp.py"
 cp "$SRC/LICENSE" "$SRC/README.md" "$STAGE/" 2>/dev/null || true
 find "$STAGE" -name '__pycache__' -type d -prune -exec rm -rf {} +
 rm -f "$STAGE/web/__test_wallet.json"
@@ -85,14 +88,39 @@ EOF
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1 || true
 ok "App menu entry: Fidelock"
 
-# 6. Friendly checks
+# 6. Native window. Fidelock's own code needs nothing extra; the desktop window
+#    uses Qt WebEngine from your distribution (a small Python binding package).
+if "$PY" -c 'import PyQt6.QtWebEngineWidgets' >/dev/null 2>&1; then
+  ok "Native desktop window (Qt WebEngine)"
+else
+  PKG=""; INSTALL=""
+  if command -v apt-get >/dev/null 2>&1; then PKG="python3-pyqt6.qtwebengine"; INSTALL="sudo apt-get install -y $PKG"
+  elif command -v dnf >/dev/null 2>&1; then PKG="python3-pyqt6-webengine"; INSTALL="sudo dnf install -y $PKG"
+  elif command -v pacman >/dev/null 2>&1; then PKG="python-pyqt6-webengine"; INSTALL="sudo pacman -S --needed --noconfirm $PKG"
+  fi
+  if [ -n "$INSTALL" ] && [ -t 0 ]; then
+    echo
+    echo "  The desktop window needs one package from your distribution: $PKG"
+    printf "  Install it now with \"%s\"? [Y/n] " "$INSTALL"
+    read -r answer || answer=n
+    case "$answer" in
+      n|N|no|No) warn "Skipped. Fidelock will open in a browser window instead." ;;
+      *) if sh -c "$INSTALL" && "$PY" -c 'import PyQt6.QtWebEngineWidgets' >/dev/null 2>&1; then ok "Native desktop window (Qt WebEngine)"
+         else warn "Could not install $PKG. Fidelock will open in a browser window instead."; fi ;;
+    esac
+  else
+    warn "For the native desktop window, install your distribution's PyQt6 WebEngine package ($([ -n "$PKG" ] && echo "$PKG" || echo "python3 PyQt6 WebEngine")). Until then Fidelock opens in a browser window."
+  fi
+fi
+
+# 7. Friendly checks
 case ":$PATH:" in *":$BIN:"*) ;; *) warn "$BIN is not on your PATH. Add this line to ~/.profile:  export PATH=\"$BIN:\$PATH\"" ;; esac
 found=""
-for b in chromium chromium-browser google-chrome google-chrome-stable brave-browser brave microsoft-edge microsoft-edge-stable vivaldi-stable vivaldi; do
+for b in chromium chromium-browser google-chrome google-chrome-stable brave-browser brave microsoft-edge microsoft-edge-stable vivaldi-stable vivaldi helium thorium-browser ungoogled-chromium opera; do
   command -v "$b" >/dev/null 2>&1 && { found=$b; break; }
 done
-[ -n "$found" ] && ok "Desktop window uses $found (private profile, no extensions)" \
-  || { command -v firefox >/dev/null 2>&1 && ok "Desktop window uses Firefox (private profile)" || warn "No Chromium-based browser or Firefox found. The desktop app will open in your default browser."; }
+"$PY" -c 'import PyQt6.QtWebEngineWidgets' >/dev/null 2>&1 || { [ -n "$found" ] && ok "Browser window fallback: $found (private profile, no extensions)" \
+  || { command -v firefox >/dev/null 2>&1 && ok "Desktop window uses Firefox (private profile)" || warn "No Chromium-based browser or Firefox found. The desktop app will open in your default browser."; }; }
 
 echo
 say "Done."

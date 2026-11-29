@@ -14,7 +14,7 @@ import { NwcClient, parseNwcUri } from './core/nwc.js';
 import { decodeInvoice, looksLikeInvoice, looksLikeLightningAddress, invoiceFromLightningAddress, stripScheme } from './core/lightning.js';
 import { qrSvg } from './core/qr.js';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.0.1';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -146,7 +146,8 @@ function feature(ic, title, text) {
   return h('div', { class: 'card feature' }, icon(ic), h('div', null, h('b', null, title), h('span', null, text)));
 }
 function footer() {
-  return h('div', { class: 'footer' }, `Fidelock ${VERSION} · `, store.kind === 'desktop' ? 'Desktop app' : 'Stored only in this browser');
+  return h('div', { class: 'footer' }, `Fidelock ${VERSION} · `,
+    store.kind === 'desktop' ? 'Desktop app · saved in your Fidelock folder' : 'Web app · saved only in this browser');
 }
 
 function renderBroken(err) {
@@ -893,7 +894,7 @@ function openSettings(focus) {
 
   // About
   const about = h('div', { class: 'card' }, kv('Version', VERSION), kv('Network', net.label), kv('Wallet ID', S.file.id, true),
-    kv('Created', new Date(S.file.created * 1000).toLocaleDateString()), kv('Stored', store.kind === 'desktop' ? 'Desktop app data folder' : 'This browser only'));
+    kv('Created', new Date(S.file.created * 1000).toLocaleDateString()), kv('App', store.kind === 'desktop' ? 'Desktop app' : 'Web app'), kv('Stored', store.kind === 'desktop' ? 'Your Fidelock data folder' : 'This browser only'));
 
   // Remove
   const remove = h('div', { class: 'card stack' }, h('h2', null, 'Remove from this device'),

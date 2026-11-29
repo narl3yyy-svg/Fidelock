@@ -1,0 +1,22 @@
+# Changelog
+
+## 1.0.1
+
+* **Native desktop window on Linux.** `./install.sh` now gives Fidelock its own app
+  window (Qt WebEngine from your distribution) instead of a browser tab. The installer
+  offers to install the one package it needs. The window only shows Fidelock, keeps no
+  history or cache, opens links in your normal browser, and saves backups through a Save
+  dialog. Without it, Fidelock falls back to a private browser window.
+* **Web app with nothing installed:** `./run.sh` (Linux) and `./runmac.sh` (macOS) serve
+  the web app on this computer at `http://127.0.0.1:47210` and open it in your browser. The
+  installers are now only for the desktop app.
+* The app now says which one you are using: *Web app · saved only in this browser*, or
+  *Desktop app · saved in your Fidelock folder*.
+* `fidelock gui --browser` opens a browser window instead of the native window.
+* More Chromium-based browsers are recognised for the browser window (Helium, Thorium,
+  Ungoogled Chromium, Opera).
+
+## 1.0.0
+
+* First release: live wallet, cold vault (vault password + key file), Lightning through
+  Nostr Wallet Connect, web app, desktop app and command line for Linux and macOS.

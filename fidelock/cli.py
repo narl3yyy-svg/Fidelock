@@ -434,7 +434,7 @@ def cmd_lightning(ctx, a):
 
 def cmd_gui(ctx, a):
     from .desktop import run
-    run(show=not a.no_window, port=a.port)
+    run(show=not a.no_window, port=a.port, browser=a.browser)
 
 
 def build_parser():
@@ -486,6 +486,7 @@ def build_parser():
     s = sub.add_parser("gui", help="open the desktop app")
     s.add_argument("--no-window", action="store_true", help="only print the address to open")
     s.add_argument("--port", type=int, default=0)
+    s.add_argument("--browser", action="store_true", help="use a browser window instead of the native window")
     s.set_defaults(fn=cmd_gui)
     return p
 

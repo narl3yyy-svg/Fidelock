@@ -2,6 +2,7 @@
 # Fidelock installer for macOS on Apple silicon (M1 and newer). No root, no downloads,
 # no third-party packages.
 #   ./installmac.sh         install or upgrade for this user
+# (For the web app with nothing installed, use ./runmac.sh instead.)
 # Installs:  ~/.local/lib/fidelock        program files
 #            ~/.local/bin/fidelock        command
 #            ~/Applications/Fidelock.app  app for Launchpad, Spotlight and the Dock
@@ -54,6 +55,7 @@ mkdir -p "$(dirname "$LIB")" "$BIN" "$HOME/Applications"
 STAGE="$LIB.new.$$"
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 cp -R "$SRC/fidelock" "$SRC/web" "$STAGE/"
+rm -f "$STAGE/fidelock/webapp.py" "$STAGE/fidelock/window.py"
 cp "$SRC/LICENSE" "$SRC/README.md" "$STAGE/" 2>/dev/null || true
 find "$STAGE" -name '__pycache__' -type d -prune -exec rm -rf {} +
 rm -f "$STAGE/web/__test_wallet.json"
@@ -94,8 +96,8 @@ cat > "$APP.new/Contents/Info.plist" <<'EOF'
   <key>CFBundleName</key><string>Fidelock</string>
   <key>CFBundleDisplayName</key><string>Fidelock</string>
   <key>CFBundleIdentifier</key><string>app.fidelock.wallet</string>
-  <key>CFBundleVersion</key><string>1.0.0</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1.0.1</string>
+  <key>CFBundleShortVersionString</key><string>1.0.1</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Fidelock</string>
   <key>CFBundleIconFile</key><string>Fidelock</string>

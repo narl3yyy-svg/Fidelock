@@ -157,7 +157,8 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 BROWSERS_LINUX = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave-browser", "brave",
-                  "microsoft-edge", "microsoft-edge-stable", "vivaldi-stable", "vivaldi"]
+                  "microsoft-edge", "microsoft-edge-stable", "vivaldi-stable", "vivaldi", "helium", "thorium-browser",
+                  "ungoogled-chromium", "opera"]
 BROWSERS_MAC = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                 "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
                 "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -191,13 +192,25 @@ def open_app_window(url):
     return webbrowser.open(url, new=1)
 
 
-def run(show=True, port=0):
+def run(show=True, port=0, browser=False):
     root = web_root()
     srv = Server(("127.0.0.1", port), None)
     actual = srv.server_address[1]
     srv.RequestHandlerClass = make_handler(root, actual)
     url = f"http://127.0.0.1:{actual}/?desktop={State.token}"
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    # Native window first (Linux with Qt WebEngine); it closes the app when it closes.
+    if show and not browser and sys.platform.startswith("linux"):
+        from . import window
+        if window.available():
+            try:
+                window.run(url, actual, os.path.join(root, "icon-512.png"))
+                srv.shutdown()
+                return
+            except Exception as e:  # no display, broken Qt, ...: fall back to a browser window
+                print(f"The native window could not start ({e}). Opening a browser window instead.", file=sys.stderr)
+        else:
+            print("Tip: install the native window with ./install.sh (or your package manager's python3-pyqt6 WebEngine package).", file=sys.stderr)
     if show:
         if not open_app_window(url):
             print("Open this address in your browser:\n" + url)
