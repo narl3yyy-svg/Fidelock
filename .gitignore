@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.claude/
+web/__test_wallet.json
+*.tmp
+.DS_Store

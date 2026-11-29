@@ -1,0 +1,934 @@
+// Fidelock web app.
+
+import { h, icon, toast, note, sheet, closeSheet, copyText, busy, seg } from './ui.js';
+import { openStore, downloadFile, readFileBytes } from './storage.js';
+import { wipe } from './core/bytes.js';
+import { NETWORKS, getNetwork, isValidAddress } from './core/networks.js';
+import { Esplora } from './core/esplora.js';
+import { Engine } from './core/engine.js';
+import {
+  createWallet, parseWalletFile, serializeWalletFile, unlockLive, makeKeyfile, keyfileMaterial,
+  sealPrefs, openPrefs, WrongSecretError, MIN_PASSWORD,
+} from './core/walletfile.js';
+import { NwcClient, parseNwcUri } from './core/nwc.js';
+import { decodeInvoice, looksLikeInvoice, looksLikeLightningAddress, invoiceFromLightningAddress, stripScheme } from './core/lightning.js';
+import { qrSvg } from './core/qr.js';
+
+export const VERSION = '1.0.0';
+
+const app = document.getElementById('app');
+const store = openStore();
+
+const S = {
+  file: null,        // parsed wallet file
+  prefs: null,       // { settings, secret }
+  live: null,        // unlocked live section { net, liveSeed, vaultPub, liveKey }
+  engine: null,
+  nwc: null, nwcUri: null, ln: { balance: null, txs: [], error: null },
+  syncing: false, syncError: null, fees: null,
+};
+
+const DEFAULT_SETTINGS = { unit: 'sats', theme: 'system', lockMinutes: 10, servers: null };
+const settings = () => ({ ...DEFAULT_SETTINGS, ...((S.prefs && S.prefs.settings) || {}) });
+
+// ---------- formatting ----------
+function fmtSats(sats, unit = settings().unit, sign = false) {
+  const neg = sats < 0;
+  const v = Math.abs(sats);
+  let s;
+  if (unit === 'btc') {
+    const whole = Math.floor(v / 1e8), frac = String(v % 1e8).padStart(8, '0');
+    s = `${whole.toLocaleString('en-US')}.${frac} BTC`;
+  } else s = `${v.toLocaleString('en-US')} sats`;
+  return (neg ? '−' : sign && sats > 0 ? '+' : '') + s;
+}
+function parseAmount(text, unit) {
+  const s = String(text).trim().replace(/[,_\s]/g, '');
+  if (!s) throw new Error('Enter an amount.');
+  let sats;
+  if (unit === 'btc') {
+    if (!/^\d+(\.\d{0,8})?$/.test(s)) throw new Error('Enter the amount in BTC, up to 8 decimal places.');
+    const [w, f = ''] = s.split('.');
+    sats = Number(w) * 1e8 + Number(f.padEnd(8, '0'));
+  } else {
+    if (!/^\d+$/.test(s)) throw new Error('Enter a whole number of sats.');
+    sats = Number(s);
+  }
+  if (!Number.isSafeInteger(sats) || sats <= 0) throw new Error('Enter an amount above zero.');
+  if (sats > 21e14) throw new Error('That is more bitcoin than exists.');
+  return sats;
+}
+function when(ts) {
+  const d = new Date(ts * 1000);
+  const diff = (Date.now() - d.getTime()) / 1000;
+  if (diff < 60) return 'Just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
+  return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+// ---------- preferences ----------
+async function loadPrefs() {
+  let p = null;
+  try { const raw = await store.get('prefs'); p = raw ? JSON.parse(raw) : null; } catch { p = null; }
+  S.prefs = p && typeof p === 'object' ? p : { settings: {}, secret: null };
+  applyTheme();
+}
+async function savePrefs() { await store.put('prefs', JSON.stringify(S.prefs)); }
+async function saveSetting(k, v) { S.prefs.settings = { ...S.prefs.settings, [k]: v }; await savePrefs(); }
+function readSecret() {
+  if (!S.prefs.secret || !S.live) return {};
+  try { return openPrefs(S.live.liveKey, S.file, S.prefs.secret); } catch { return {}; }
+}
+async function writeSecret(obj) {
+  S.prefs.secret = sealPrefs(S.live.liveKey, S.file, obj);
+  await savePrefs();
+}
+function applyTheme() {
+  const t = settings().theme;
+  if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  else document.documentElement.removeAttribute('data-theme');
+}
+
+// ---------- auto-lock ----------
+let lockTimer = null;
+function armLock() {
+  clearTimeout(lockTimer);
+  if (!S.live) return;
+  lockTimer = setTimeout(() => { lock(); toast('Locked after inactivity'); }, settings().lockMinutes * 60000);
+}
+['pointerdown', 'keydown', 'touchstart'].forEach((ev) => document.addEventListener(ev, armLock, { passive: true }));
+
+function lock() {
+  closeSheet();
+  if (S.engine) S.engine.lock();
+  if (S.live) { wipe(S.live.liveSeed); wipe(S.live.liveKey); }
+  if (S.nwc) S.nwc.close();
+  Object.assign(S, { live: null, engine: null, nwc: null, nwcUri: null, ln: { balance: null, txs: [], error: null }, fees: null, syncError: null });
+  clearTimeout(lockTimer);
+  route();
+}
+
+// ---------- routing ----------
+async function route() {
+  if (!S.file) {
+    const raw = await store.get('wallet');
+    if (raw) {
+      try { S.file = parseWalletFile(raw); } catch (e) { return renderBroken(e); }
+    }
+  }
+  if (!S.file) return renderWelcome();
+  if (!S.live) return renderUnlock();
+  return renderHome();
+}
+
+function screen(...nodes) { app.replaceChildren(...nodes.flat().filter(Boolean)); window.scrollTo(0, 0); }
+function logo(size = 30) { return h('img', { src: 'icon.svg', alt: '', width: size, height: size }); }
+
+// ---------- welcome ----------
+function renderWelcome() {
+  screen(
+    h('div', { class: 'hero' }, logo(84), h('h1', null, 'Fidelock'), h('p', null, 'Your Bitcoin, in your hands. Spend instantly, store safely.')),
+    h('div', { class: 'features' },
+      feature('wallet', 'Live wallet', 'Everyday bitcoin, ready to send or receive at any moment.'),
+      feature('shield', 'Cold vault', 'Long-term savings that only move with your vault password and your key file.'),
+      feature('zap', 'Lightning', 'Instant, low-fee payments through the Lightning node or wallet you connect.'),
+      feature('lock', 'Yours alone', 'No accounts, no cloud, no tracking. Your wallet file never leaves your devices.'),
+    ),
+    h('div', { class: 'stack' },
+      h('button', { class: 'btn', onclick: () => renderCreate() }, 'Create a new wallet'),
+      h('button', { class: 'btn secondary', onclick: () => renderImport() }, icon('upload'), 'Open a wallet file'),
+    ),
+    footer(),
+  );
+}
+function feature(ic, title, text) {
+  return h('div', { class: 'card feature' }, icon(ic), h('div', null, h('b', null, title), h('span', null, text)));
+}
+function footer() {
+  return h('div', { class: 'footer' }, `Fidelock ${VERSION} · `, store.kind === 'desktop' ? 'Desktop app' : 'Stored only in this browser');
+}
+
+function renderBroken(err) {
+  screen(h('div', { class: 'hero' }, logo(64), h('h1', null, 'Wallet file problem')),
+    note('bad', h('p', null, err.message), h('p', { class: 'small' }, 'Open one of your backup copies to continue.')),
+    h('div', { class: 'spacer' }),
+    h('button', { class: 'btn', onclick: () => renderImport(true) }, 'Open a backup copy'));
+}
+
+// ---------- create ----------
+function strength(pw) {
+  let classes = 0;
+  if (/[a-z]/.test(pw)) classes++;
+  if (/[A-Z]/.test(pw)) classes++;
+  if (/[0-9]/.test(pw)) classes++;
+  if (/[^A-Za-z0-9]/.test(pw)) classes++;
+  const words = pw.trim().split(/\s+/).length;
+  let bits = pw.length * Math.log2([1, 26, 52, 62, 94][classes] || 26);
+  if (words >= 4) bits = Math.max(bits, words * 11);
+  if (/^(.)\1+$/.test(pw) || /^(0123|1234|abcd|pass|qwer)/i.test(pw)) bits = Math.min(bits, 20);
+  return bits;
+}
+function passwordField(label, onInput, autocomplete = 'new-password') {
+  const input = h('input', { class: 'input', type: 'password', autocomplete, spellcheck: 'false' });
+  const bar = h('div');
+  const lbl = h('div', { class: 'meter-label' }, ' ');
+  input.addEventListener('input', () => {
+    const b = strength(input.value);
+    const pct = Math.min(100, (b / 90) * 100);
+    const [txt, col] = input.value.length < MIN_PASSWORD ? [`At least ${MIN_PASSWORD} characters`, 'var(--bad)'] : b < 50 ? ['Weak', 'var(--bad)'] : b < 70 ? ['Good', 'var(--warn)'] : ['Strong', 'var(--good)'];
+    bar.style.width = (input.value ? pct : 0) + '%';
+    bar.style.background = col;
+    lbl.textContent = input.value ? txt : ' ';
+    onInput && onInput();
+  });
+  return { el: h('label', { class: 'field' }, h('span', null, label), input, h('div', { class: 'meter' }, bar), lbl), input };
+}
+function plainPassword(label, autocomplete = 'new-password') {
+  const input = h('input', { class: 'input', type: 'password', autocomplete, spellcheck: 'false' });
+  return { el: h('label', { class: 'field' }, h('span', null, label), input), input };
+}
+function steps(n, total) { return h('div', { class: 'steps' }, [...Array(total)].map((_, i) => h('div', { class: i < n ? 'on' : '' }))); }
+function backBtn(fn) { return h('button', { class: 'btn link', onclick: fn }, '← Back'); }
+
+function renderCreate() {
+  const draft = { network: 'mainnet', password: '', vaultPassword: '', keyfile: null, keyfileSaved: false, keyfileName: null };
+  stepPassword(draft);
+}
+
+function stepPassword(d) {
+  const err = h('div');
+  const p1 = passwordField('Wallet password');
+  const p2 = plainPassword('Repeat wallet password');
+  let network = d.network;
+  const netSeg = seg(Object.values(NETWORKS).map((n) => ({ value: n.name, label: n.label })), network, (v) => { network = v; });
+  const next = h('button', { class: 'btn', onclick: () => {
+    err.replaceChildren();
+    if (p1.input.value.length < MIN_PASSWORD) return err.append(note('bad', `Use at least ${MIN_PASSWORD} characters.`));
+    if (p1.input.value !== p2.input.value) return err.append(note('bad', 'The passwords do not match.'));
+    if (strength(p1.input.value) < 50) return err.append(note('bad', 'This password is too easy to guess. Add more words or characters.'));
+    d.password = p1.input.value; d.network = network;
+    stepVault(d);
+  } }, 'Continue');
+  screen(backBtn(renderWelcome), steps(1, 3),
+    h('div', { class: 'stack' },
+      h('h1', null, 'Choose a wallet password'),
+      h('p', { class: 'muted' }, 'This opens Fidelock and your live wallet on this device. A long phrase of four or more random words works well.'),
+      p1.el, p2.el,
+      note('warn', h('b', null, 'There is no recovery phrase and no reset. '), 'If you forget this password, nobody can open the wallet, including us.'),
+      h('details', null, h('summary', { class: 'small muted' }, 'Advanced: network'), h('div', { class: 'spacer' }), netSeg,
+        h('p', { class: 'small muted', style: 'margin-top:8px' }, 'Use Testnet4 or Signet to practise with coins that have no value.')),
+      err, next));
+  p1.input.focus();
+}
+
+function stepVault(d) {
+  const err = h('div');
+  const p1 = passwordField('Vault password');
+  const p2 = plainPassword('Repeat vault password');
+  const kfStatus = h('div');
+  const showKf = () => {
+    kfStatus.replaceChildren(d.keyfile
+      ? note('', h('b', null, 'Key file ready: '), d.keyfileName)
+      : h('p', { class: 'small muted' }, 'Pick one option.'));
+  };
+  const newKf = h('button', { class: 'btn secondary', type: 'button', onclick: () => {
+    const kf = makeKeyfile();
+    d.keyfile = kf.material; d.keyfileName = 'fidelock-vault.fidekey'; d.keyfileSaved = true;
+    downloadFile('fidelock-vault.fidekey', kf.text, 'text/plain');
+    showKf();
+    toast('Key file saved to your downloads');
+  } }, icon('key'), 'Create a key file');
+  const fileIn = h('input', { type: 'file', class: 'hidden', onchange: async () => {
+    const f = fileIn.files[0];
+    if (!f) return;
+    try { d.keyfile = keyfileMaterial(await readFileBytes(f)); d.keyfileName = f.name; d.keyfileSaved = true; showKf(); } catch (e) { toast(e.message, true); }
+    fileIn.value = '';
+  } });
+  const useKf = h('button', { class: 'btn secondary', type: 'button', onclick: () => fileIn.click() }, icon('file'), 'Use my own file');
+  showKf();
+  const next = h('button', { class: 'btn vault', onclick: async () => {
+    err.replaceChildren();
+    if (p1.input.value.length < MIN_PASSWORD) return err.append(note('bad', `Use at least ${MIN_PASSWORD} characters.`));
+    if (p1.input.value !== p2.input.value) return err.append(note('bad', 'The vault passwords do not match.'));
+    if (strength(p1.input.value) < 50) return err.append(note('bad', 'This vault password is too easy to guess.'));
+    if (!d.keyfile) return err.append(note('bad', 'Create a key file or choose one.'));
+    d.vaultPassword = p1.input.value;
+    const done = busy(next, 'Creating your wallet…');
+    try {
+      const file = await createWallet({ network: d.network, password: d.password, vaultPassword: d.vaultPassword, keyfile: d.keyfile });
+      await store.put('wallet', serializeWalletFile(file));
+      await store.persist();
+      S.file = file;
+      S.live = await unlockLive(file, d.password);
+      d.password = d.vaultPassword = '';
+      wipe(d.keyfile);
+      stepBackup();
+    } catch (e) { done(); err.append(note('bad', e.message)); }
+  } }, icon('shield'), 'Create wallet');
+  screen(backBtn(() => stepPassword(d)), steps(2, 3),
+    h('div', { class: 'stack' },
+      h('h1', null, 'Lock your cold vault'),
+      h('p', { class: 'muted' }, 'Coins in the vault can only leave it with two things together: the vault password and a key file. Keep the key file somewhere else, like a USB stick.'),
+      p1.el, p2.el,
+      h('div', { class: 'field' }, h('span', null, 'Key file'), h('div', { class: 'btn-row' }, newKf, useKf), fileIn),
+      kfStatus,
+      h('p', { class: 'small muted' }, 'Your own file can be any file that never changes, such as an SSH private key. If the file ever changes, the vault cannot be opened.'),
+      note('info', 'Use a different vault password from your wallet password. Then someone who learns one of them still cannot touch your savings.'),
+      err, next));
+}
+
+function stepBackup() {
+  let downloaded = 0;
+  const name = walletFileName();
+  const texts = [
+    'I saved the wallet file in at least two places (for example a USB stick and another computer).',
+    'I saved the key file in at least two places, apart from the wallet file.',
+    'I understand there is no recovery phrase. My files and my passwords are the only way back in.',
+  ];
+  const checks = texts.map(() => h('input', { type: 'checkbox', onchange: () => upd() }));
+  const labels = checks.map((c, i) => h('label', { class: 'check' }, c, h('span', null, texts[i])));
+  const count = h('span', { class: 'small muted' });
+  const dl = h('button', { class: 'btn secondary', onclick: () => {
+    downloadFile(name, serializeWalletFile(S.file), 'application/json');
+    downloaded++;
+    count.textContent = `Saved ${downloaded} ${downloaded === 1 ? 'copy' : 'copies'}. Move copies to different places.`;
+    upd();
+  } }, icon('download'), 'Download wallet file');
+  const go = h('button', { class: 'btn', disabled: true, onclick: () => { startSession(); } }, 'Open my wallet');
+  const upd = () => { go.disabled = !(downloaded > 0 && checks.every((c) => c.checked)); };
+  screen(steps(3, 3),
+    h('div', { class: 'stack' },
+      h('h1', null, 'Back up your wallet'),
+      h('p', { class: 'muted' }, `Your wallet file (${name}) holds both the live wallet and the vault, locked by your passwords. It never changes, so a copy you make today works forever.`),
+      dl, count,
+      note('warn', h('b', null, 'Copy both files to at least two safe places. '), 'If this device breaks and you have no copy, the coins are lost. Good places: two USB sticks kept in different rooms, an external drive, another computer you own.'),
+      ...labels, go));
+}
+function walletFileName() {
+  const net = S.file.network === 'mainnet' ? '' : '-' + S.file.network;
+  return `fidelock-wallet${net}-${S.file.id.slice(0, 6)}.fidelock`;
+}
+
+// ---------- import ----------
+function renderImport(replace = false) {
+  const err = h('div');
+  const pw = plainPassword('Wallet password', 'current-password');
+  let parsed = null;
+  const info = h('div');
+  const fileIn = h('input', { type: 'file', accept: '.fidelock,application/json', class: 'hidden', onchange: async () => {
+    err.replaceChildren(); info.replaceChildren();
+    const f = fileIn.files[0];
+    if (!f) return;
+    try {
+      parsed = parseWalletFile(new TextDecoder().decode(await readFileBytes(f)));
+      info.append(note('', h('b', null, f.name), ` · ${getNetwork(parsed.network).label} · created ${new Date(parsed.created * 1000).toLocaleDateString()}`));
+      pw.input.focus();
+    } catch (e) { parsed = null; err.append(note('bad', e.message)); }
+  } });
+  const pick = h('button', { class: 'btn secondary', onclick: () => fileIn.click() }, icon('file'), 'Choose wallet file');
+  const open = h('button', { class: 'btn', onclick: async () => {
+    err.replaceChildren();
+    if (!parsed) return err.append(note('bad', 'Choose your .fidelock wallet file first.'));
+    const done = busy(open, 'Opening…');
+    try {
+      const live = await unlockLive(parsed, pw.input.value);
+      await store.put('wallet', serializeWalletFile(parsed));
+      if (replace) { S.prefs = { settings: S.prefs.settings, secret: null }; await savePrefs(); }
+      await store.persist();
+      S.file = parsed; S.live = live;
+      startSession();
+    } catch (e) { done(); err.append(note('bad', e instanceof WrongSecretError ? e.message : e.message)); }
+  } }, 'Open wallet');
+  pw.input.addEventListener('keydown', (e) => { if (e.key === 'Enter') open.click(); });
+  screen(backBtn(() => (S.file ? renderUnlock() : renderWelcome())),
+    h('div', { class: 'stack' },
+      h('h1', null, 'Open a wallet file'),
+      h('p', { class: 'muted' }, 'Choose a .fidelock file you saved before. It stays on this device.'),
+      fileIn, pick, info, pw.el, err, open));
+}
+
+// ---------- unlock ----------
+function renderUnlock() {
+  const err = h('div');
+  const pw = plainPassword('Password', 'current-password');
+  const go = h('button', { class: 'btn', onclick: async () => {
+    err.replaceChildren();
+    const done = busy(go, 'Unlocking…');
+    try {
+      S.live = await unlockLive(S.file, pw.input.value);
+      pw.input.value = '';
+      startSession();
+    } catch (e) { done(); err.append(note('bad', e.message)); pw.input.select(); }
+  } }, icon('lock'), 'Unlock');
+  pw.input.addEventListener('keydown', (e) => { if (e.key === 'Enter') go.click(); });
+  const net = getNetwork(S.file.network);
+  screen(
+    h('div', { class: 'hero' }, logo(72), h('h1', null, 'Welcome back'),
+      h('p', null, net.name === 'mainnet' ? 'Enter your wallet password.' : `${net.label} wallet. Enter your password.`)),
+    h('div', { class: 'card stack' }, pw.el, err, go),
+    h('div', { class: 'center' }, h('button', { class: 'btn link', onclick: () => renderImport(true) }, 'Open a different wallet file')),
+    footer());
+  pw.input.focus();
+}
+
+// ---------- session ----------
+function servers() {
+  const custom = settings().servers;
+  return custom && custom.length ? custom : getNetwork(S.file.network).servers;
+}
+function startSession() {
+  S.engine = new Engine({ net: S.live.net, liveSeed: S.live.liveSeed, vaultPub: S.live.vaultPub, esplora: new Esplora(servers()) });
+  const secret = readSecret();
+  if (secret.nwc) { try { S.nwc = new NwcClient(secret.nwc); S.nwcUri = secret.nwc; } catch { S.nwc = null; } }
+  armLock();
+  renderHome();
+  refresh();
+}
+
+async function refresh(full = true) {
+  if (!S.engine || S.syncing) return;
+  S.syncing = true;
+  renderHome();
+  const tasks = [
+    S.engine.sync(full).then(() => { S.syncError = null; }).catch((e) => { S.syncError = e.message; }),
+    S.engine.esplora.feeRates().then((f) => { S.fees = f; }).catch(() => {}),
+  ];
+  if (S.nwc) {
+    tasks.push((async () => {
+      try {
+        S.ln.balance = await S.nwc.getBalance();
+        S.ln.error = null;
+        try { S.ln.txs = await S.nwc.listTransactions(20); } catch { S.ln.txs = []; }
+      } catch (e) { S.ln.error = e.message; }
+    })());
+  }
+  await Promise.all(tasks);
+  S.syncing = false;
+  if (S.engine) renderHome();
+}
+setInterval(() => { if (S.engine && document.visibilityState === 'visible' && !document.querySelector('.overlay')) refresh(false); }, 90000);
+setInterval(() => { if (store.heartbeat) store.heartbeat(); }, 10000);
+if (store.heartbeat) store.heartbeat();
+document.addEventListener('visibilitychange', () => { if (store.heartbeat && document.visibilityState === 'visible') store.heartbeat(); });
+
+// ---------- home ----------
+function renderHome() {
+  if (!S.engine) return;
+  const e = S.engine;
+  const net = getNetwork(S.file.network);
+  const synced = e.lastSync > 0;
+  const lnBal = S.nwc && S.ln.balance !== null ? S.ln.balance : 0;
+  const total = e.live.total + e.vault.total + lnBal;
+  const refreshBtn = h('button', { class: 'icon-btn' + (S.syncing ? ' spin' : ''), 'aria-label': 'Refresh', title: 'Refresh', onclick: () => refresh() }, icon('refresh'));
+  const pending = e.live.pending + e.vault.pending;
+
+  const acct = (cls, ic, name, hint, bal, sub, onclick) =>
+    h('button', { class: `card acct ${cls}`, onclick }, h('div', { class: 'dot' }, icon(ic)),
+      h('div', { class: 'meta' }, h('div', { class: 'name' }, name), h('div', { class: 'hint' }, hint)),
+      h('div', { class: 'bal' }, bal, sub ? h('small', null, sub) : null));
+
+  const lnCard = S.nwc
+    ? acct('ln', 'zap', 'Lightning', S.ln.error ? 'Not reachable' : 'Instant payments',
+      S.ln.balance === null ? '…' : fmtSats(S.ln.balance), null, () => openReceive('lightning'))
+    : acct('ln', 'zap', 'Lightning', 'Connect your Lightning wallet', 'Connect', null, () => openSettings('lightning'));
+
+  screen(
+    h('div', { class: 'top' },
+      h('div', { class: 'brand' }, logo(), 'Fidelock', net.name !== 'mainnet' ? h('span', { class: 'badge' }, net.label) : null),
+      refreshBtn,
+      h('button', { class: 'icon-btn', 'aria-label': 'Settings', title: 'Settings', onclick: () => openSettings() }, icon('settings')),
+      h('button', { class: 'icon-btn', 'aria-label': 'Lock', title: 'Lock', onclick: () => lock() }, icon('lock'))),
+    h('div', { class: 'stack' },
+      S.syncError ? note('bad', S.syncError) : null,
+      h('div', { class: 'card total' },
+        h('div', { class: 'label' }, 'Total balance'),
+        h('div', { class: 'amount' }, synced ? fmtSats(total) : '…'),
+        h('div', { class: 'sub' }, !synced ? 'Checking the blockchain…' : pending ? `${fmtSats(pending, undefined, true)} waiting for confirmation` : 'All confirmed')),
+      h('div', { class: 'actions' },
+        h('button', { class: 'action', onclick: () => openReceive('live') }, icon('receive'), 'Receive'),
+        h('button', { class: 'action', onclick: () => openSend() }, icon('send'), 'Send'),
+        h('button', { class: 'action', onclick: () => openMove() }, icon('move'), 'Move')),
+      h('div', { class: 'accounts' },
+        acct('live', 'wallet', 'Live wallet', 'Ready to spend', synced ? fmtSats(e.live.total) : '…', e.live.pending ? `${fmtSats(e.live.pending, undefined, true)} pending` : null, () => openReceive('live')),
+        acct('vault', 'shield', 'Cold vault', 'Needs vault password + key file', synced ? fmtSats(e.vault.total) : '…', e.vault.pending ? `${fmtSats(e.vault.pending, undefined, true)} pending` : null, () => openReceive('vault')),
+        lnCard)),
+    h('div', { class: 'section-title' }, 'Activity'),
+    activity(),
+    footer());
+}
+
+function activity() {
+  const e = S.engine;
+  const net = getNetwork(S.file.network);
+  const items = e.history.map((t) => ({ ...t, src: 'chain' }));
+  for (const t of S.ln.txs || []) {
+    items.push({ src: 'ln', kind: t.type === 'incoming' ? 'received' : 'sent', amount: Math.floor(Number(t.amount || 0) / 1000), fee: Math.floor(Number(t.fees_paid || 0) / 1000),
+      time: t.settled_at || t.created_at || 0, confirmed: !!t.settled_at || t.type === 'outgoing', desc: t.description || '' });
+  }
+  items.sort((a, b) => (b.time || 0) - (a.time || 0));
+  if (!items.length) {
+    return h('div', { class: 'card list' }, h('div', { class: 'empty' }, e.lastSync ? 'No activity yet. Tap Receive to get your first address.' : 'Loading…'));
+  }
+  const rows = items.slice(0, 50).map((t) => {
+    let title, amt, ic;
+    if (t.src === 'ln') {
+      title = (t.kind === 'received' ? 'Received' : 'Sent') + ' · Lightning';
+      amt = t.kind === 'received' ? t.amount : -(t.amount + t.fee);
+      ic = 'zap';
+    } else if (t.kind === 'to-vault') { title = 'Moved to cold vault'; amt = t.vault; ic = 'shield'; } else if (t.kind === 'to-live') { title = 'Moved to live wallet'; amt = t.live; ic = 'wallet'; } else if (t.kind === 'received') {
+      title = t.vault > 0 && t.live <= 0 ? 'Received · Cold vault' : 'Received · Live wallet';
+      amt = t.live + t.vault; ic = 'receive';
+    } else { title = t.vault < 0 ? 'Sent · Cold vault' : 'Sent'; amt = t.live + t.vault; ic = 'send'; }
+    const status = t.confirmed ? when(t.time) : 'Pending';
+    const body = [h('div', { class: 'ico' }, icon(t.confirmed ? ic : 'clock')),
+      h('div', { class: 'main' }, h('div', { class: 'title' }, title), h('div', { class: 'when' }, status, t.desc ? ' · ' + t.desc.slice(0, 60) : '')),
+      h('div', { class: 'amt' + (amt > 0 && !t.kind.startsWith('to-') ? ' pos' : '') }, t.kind && t.kind.startsWith('to-') ? fmtSats(Math.abs(amt)) : fmtSats(amt, undefined, true))];
+    return t.src === 'chain'
+      ? h('a', { class: 'row tx', href: `${net.explorer}/tx/${t.txid}`, target: '_blank', rel: 'noopener noreferrer' }, body)
+      : h('div', { class: 'row' }, body);
+  });
+  return h('div', { class: 'card list' }, rows);
+}
+
+// ---------- receive ----------
+function qrBlock(text) {
+  const img = h('img', { alt: 'QR code', src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(qrSvg(text)) });
+  return h('div', { class: 'qr' }, img);
+}
+
+function openReceive(which = 'live') {
+  const sh = sheet('Receive');
+  const opts = [
+    { value: 'live', label: 'Live', icon: 'wallet' },
+    { value: 'vault', label: 'Cold vault', icon: 'shield' },
+    { value: 'lightning', label: 'Lightning', icon: 'zap' },
+  ];
+  const content = h('div', { class: 'stack' });
+  const show = (w) => {
+    if (w === 'lightning') return content.replaceChildren(receiveLightning());
+    const a = S.engine.account(w);
+    if (!S.engine.lastSync) return content.replaceChildren(h('div', { class: 'empty' }, 'Checking which addresses are new… try again in a moment.'));
+    const addr = a.receiveAddress();
+    content.replaceChildren(
+      qrBlock('bitcoin:' + addr),
+      h('div', { class: 'addr' }, addr),
+      h('button', { class: 'btn secondary', onclick: () => copyText(addr) }, icon('copy'), 'Copy address'),
+      w === 'vault'
+        ? note('', 'Anyone can send to your cold vault. Taking coins out needs your vault password and key file.')
+        : note('', 'A new address appears after each payment, for your privacy. Old addresses keep working.'));
+  };
+  sh.set(seg(opts, which, show), content);
+  show(which);
+}
+
+function receiveLightning() {
+  if (!S.nwc) {
+    return h('div', { class: 'stack' }, note('', 'Connect a Lightning wallet to receive instant payments.'),
+      h('button', { class: 'btn ln', onclick: () => openSettings('lightning') }, icon('zap'), 'Connect Lightning'));
+  }
+  const unit = settings().unit;
+  const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: unit === 'btc' ? '0.0001' : '10000' });
+  const memo = h('input', { class: 'input', maxlength: 120, placeholder: 'What is it for? (optional)' });
+  const out = h('div', { class: 'stack' });
+  const go = h('button', { class: 'btn ln', onclick: async () => {
+    out.replaceChildren();
+    let sats;
+    try { sats = parseAmount(amt.value, unit); } catch (e) { return out.append(note('bad', e.message)); }
+    const done = busy(go, 'Creating invoice…');
+    try {
+      const r = await S.nwc.makeInvoice(sats, memo.value.trim());
+      const inv = r.invoice;
+      decodeInvoice(inv);
+      out.replaceChildren(qrBlock('lightning:' + inv), h('div', { class: 'addr small' }, inv),
+        h('button', { class: 'btn secondary', onclick: () => copyText(inv) }, icon('copy'), 'Copy invoice'),
+        h('p', { class: 'small muted center' }, `Invoice for ${fmtSats(sats)}. It shows in Activity once paid.`));
+    } catch (e) { out.append(note('bad', e.message)); }
+    done();
+  } }, 'Create invoice');
+  return h('div', { class: 'stack' }, h('label', { class: 'field' }, h('span', null, `Amount (${unit === 'btc' ? 'BTC' : 'sats'})`), amt),
+    h('label', { class: 'field' }, h('span', null, 'Note'), memo), go, out);
+}
+
+// ---------- fee picker ----------
+function feePicker(onChange) {
+  const f = S.fees || { fast: 10, normal: 5, slow: 2 };
+  let pick = 'normal';
+  const custom = h('input', { class: 'input hidden', inputmode: 'numeric', placeholder: 'sat/vB, for example 3', style: 'margin-top:8px' });
+  const wrap = h('div', { class: 'chips' });
+  const render = () => wrap.replaceChildren(...[['fast', 'Fast', '~10 min'], ['normal', 'Normal', '~1 hour'], ['slow', 'Slow', '~1 day'], ['custom', 'Custom', 'sat/vB']].map(([k, label, eta]) =>
+    h('button', { type: 'button', class: 'chip' + (k === pick ? ' on' : ''), onclick: () => { pick = k; custom.classList.toggle('hidden', k !== 'custom'); render(); if (k === 'custom') custom.focus(); onChange && onChange(); } },
+      h('b', null, label), h('small', null, k === 'custom' ? eta : `${f[k]} sat/vB · ${eta}`))));
+  render();
+  return {
+    el: h('div', { class: 'field' }, h('span', null, 'Network fee'), wrap, custom),
+    rate: () => {
+      if (pick !== 'custom') return f[pick];
+      const v = Number(custom.value.trim());
+      if (!Number.isInteger(v) || v < 1 || v > 1000) throw new Error('Enter a custom fee between 1 and 1000 sat/vB.');
+      return v;
+    },
+  };
+}
+
+function vaultAuth() {
+  const pw = plainPassword('Vault password', 'off');
+  let material = null;
+  const name = h('span', { class: 'small muted' }, 'No key file chosen');
+  const fileIn = h('input', { type: 'file', class: 'hidden', onchange: async () => {
+    const f = fileIn.files[0];
+    if (!f) return;
+    try { material = keyfileMaterial(await readFileBytes(f)); name.textContent = f.name; } catch (e) { material = null; name.textContent = e.message; }
+    fileIn.value = '';
+  } });
+  const el = h('div', { class: 'stack' },
+    note('', h('b', null, 'Cold vault. '), 'Enter your vault password and choose your key file to approve this.'),
+    pw.el,
+    h('div', { class: 'field' }, h('span', null, 'Key file'),
+      h('div', { class: 'input-row' }, h('button', { type: 'button', class: 'btn secondary small', onclick: () => fileIn.click() }, icon('key'), 'Choose key file'), name), fileIn));
+  return { el, get: () => ({ password: pw.input.value, keyfile: material }), clear: () => { pw.input.value = ''; if (material) wipe(material); material = null; } };
+}
+
+// ---------- on-chain review + sign ----------
+function reviewOnchain(sh, plan, back) {
+  const net = getNetwork(S.file.network);
+  const auth = plan.from === 'vault' ? vaultAuth() : null;
+  const err = h('div');
+  const pct = plan.fee / plan.amount;
+  const dest = plan.to === 'live' ? 'Your live wallet' : plan.to === 'vault' ? 'Your cold vault' : plan.recipient.address;
+  const send = h('button', { class: 'btn ' + (plan.from === 'vault' ? 'vault' : 'live'), onclick: async () => {
+    err.replaceChildren();
+    const done = busy(send, plan.from === 'vault' ? 'Opening vault and signing…' : 'Signing…');
+    try {
+      let signed;
+      if (plan.from === 'vault') {
+        const { password, keyfile } = auth.get();
+        if (!keyfile) throw new Error('Choose your key file.');
+        signed = await S.engine.signVault(plan, S.file, S.live, password, keyfile);
+        auth.clear();
+      } else signed = S.engine.signLive(plan);
+      busy(send, 'Sending…');
+      await S.engine.broadcast(signed);
+      sh.set(h('div', { class: 'stack center' },
+        h('div', { class: 'acct live' }, h('div', { class: 'dot', style: 'margin:8px auto' }, icon('check'))),
+        h('h2', null, plan.to === 'vault' ? 'Moved to your cold vault' : plan.to === 'live' ? 'Moved to your live wallet' : 'Sent'),
+        h('p', { class: 'muted' }, `${fmtSats(plan.amount)} is on its way. It confirms in the next blocks.`),
+        h('a', { class: 'btn secondary', href: `${net.explorer}/tx/${signed.txid}`, target: '_blank', rel: 'noopener noreferrer' }, 'View on explorer'),
+        h('button', { class: 'btn', onclick: () => sh.close() }, 'Done')));
+      setTimeout(() => refresh(false), 2500);
+    } catch (e) { done(); err.append(note('bad', e.message)); }
+  } }, plan.from === 'vault' ? icon('shield') : icon('send'), plan.to === 'live' || plan.to === 'vault' ? 'Move now' : 'Send now');
+  sh.set(backBtn(back),
+    h('div', { class: 'card' },
+      kv('To', dest, plan.to !== 'live' && plan.to !== 'vault'),
+      kv('From', plan.from === 'vault' ? 'Cold vault' : 'Live wallet'),
+      kv('Amount', fmtSats(plan.amount)),
+      kv('Network fee', `${fmtSats(plan.fee)} (${Math.ceil(plan.fee / plan.vsize)} sat/vB)`),
+      kv('Total', fmtSats(plan.amount + plan.fee))),
+    pct > 0.1 ? note('warn', `The fee is ${Math.round(pct * 100)}% of the amount. Consider sending a larger amount or a slower fee.`) : null,
+    plan.fee / plan.vsize > 150 ? note('warn', `This fee rate (${Math.ceil(plan.fee / plan.vsize)} sat/vB) is unusually high. Go back and pick a lower or custom fee unless you are sure.`) : null,
+    plan.to !== 'live' && plan.to !== 'vault' ? note('warn', 'Check the address carefully. Bitcoin payments cannot be reversed.') : null,
+    auth ? auth.el : null, err, send);
+}
+function kv(k, v, mono = false) { return h('div', { class: 'kv' }, h('span', { class: 'k' }, k), h('span', { class: 'v' + (mono ? ' mono' : '') }, v)); }
+
+// ---------- send ----------
+function parseBip21(text) {
+  const m = /^bitcoin:([^?]+)(\?(.*))?$/i.exec(text.trim());
+  if (!m) return null;
+  const params = new URLSearchParams(m[3] || '');
+  let amount = null;
+  const a = params.get('amount');
+  if (a && /^\d+(\.\d{1,8})?$/.test(a)) amount = parseAmount(a, 'btc');
+  return { address: m[1], amount, lightning: params.get('lightning') };
+}
+
+function openSend(prefill = '') {
+  const sh = sheet('Send');
+  const unit = settings().unit;
+  let from = 'live';
+  const dest = h('textarea', { class: 'input', rows: 3, placeholder: 'Bitcoin address, Lightning invoice or Lightning address', spellcheck: 'false', autocapitalize: 'off' });
+  dest.value = prefill;
+  const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: unit === 'btc' ? '0.001' : '50000' });
+  let max = false;
+  const maxBtn = h('button', { type: 'button', class: 'btn secondary small', onclick: () => { max = !max; amt.disabled = max; amt.value = max ? 'All available' : ''; maxBtn.classList.toggle('on', max); } }, 'Max');
+  const amtField = h('label', { class: 'field' }, h('span', null, `Amount (${unit === 'btc' ? 'BTC' : 'sats'})`), h('div', { class: 'input-row' }, amt, maxBtn));
+  const fee = feePicker();
+  const info = h('div');
+  const err = h('div');
+  const fromSeg = seg([
+    { value: 'live', label: 'Live', icon: 'wallet' },
+    { value: 'vault', label: 'Cold vault', icon: 'shield' },
+    { value: 'lightning', label: 'Lightning', icon: 'zap', disabled: !S.nwc },
+  ], from, (v) => { from = v; layout(); });
+  const scanBtn = 'BarcodeDetector' in window ? h('button', { type: 'button', class: 'btn secondary small', onclick: () => scan() }, icon('scan'), 'Scan') : null;
+
+  const inspect = () => {
+    info.replaceChildren();
+    const v = dest.value.trim();
+    if (!v) return;
+    const bip = parseBip21(v);
+    if (bip) {
+      if (bip.lightning && S.nwc) { dest.value = bip.lightning; return inspect(); }
+      dest.value = bip.address;
+      if (bip.amount) amt.value = unit === 'btc' ? (bip.amount / 1e8).toFixed(8) : String(bip.amount);
+    }
+    if (looksLikeInvoice(v)) {
+      try {
+        const inv = decodeInvoice(v);
+        if (S.nwc && from !== 'lightning') { from = 'lightning'; fromSeg.querySelectorAll('button')[2].click(); }
+        info.append(note(inv.expired ? 'bad' : '', inv.expired ? 'This invoice has expired.' :
+          `Lightning invoice${inv.amountSats !== null ? ' for ' + fmtSats(inv.amountSats) : ''}${inv.description ? ': ' + inv.description : ''}`));
+        if (inv.amountSats !== null) { amt.value = unit === 'btc' ? (inv.amountSats / 1e8).toFixed(8) : String(inv.amountSats); }
+      } catch (e) { info.append(note('bad', e.message)); }
+    } else if (looksLikeLightningAddress(v) && S.nwc && from !== 'lightning') {
+      from = 'lightning'; fromSeg.querySelectorAll('button')[2].click();
+    }
+  };
+  dest.addEventListener('change', inspect);
+  dest.addEventListener('paste', () => setTimeout(inspect, 0));
+
+  const next = h('button', { class: 'btn', onclick: async () => {
+    err.replaceChildren();
+    const v = stripScheme(dest.value.trim());
+    const done = busy(next, 'Preparing…');
+    try {
+      if (from === 'lightning') {
+        await reviewLightning(sh, v, amt.value, unit, () => openSend(dest.value));
+        return;
+      }
+      if (looksLikeInvoice(v)) throw new Error('This is a Lightning invoice. Choose Lightning as the source.');
+      if (!isValidAddress(v, S.live.net)) throw new Error('This is not a valid Bitcoin address for ' + getNetwork(S.file.network).label + '.');
+      const amount = max ? 0 : parseAmount(amt.value, unit);
+      const plan = await S.engine.plan({ from, to: v, amount, sendMax: max, feeRate: fee.rate() });
+      reviewOnchain(sh, plan, () => openSend(dest.value));
+    } catch (e) { done(); err.append(note('bad', e.message)); }
+  } }, 'Review');
+
+  const layout = () => {
+    const ln = from === 'lightning';
+    maxBtn.classList.toggle('hidden', ln);
+    fee.el.classList.toggle('hidden', ln);
+    if (ln && max) maxBtn.click();
+  };
+  sh.set(h('div', { class: 'field' }, h('span', null, 'From'), fromSeg),
+    h('label', { class: 'field' }, h('span', { style: 'display:flex;justify-content:space-between;align-items:center' }, 'To', scanBtn), dest),
+    info, amtField, fee.el,
+    h('p', { class: 'small muted' }, `Live ${fmtSats(S.engine.live.total)} · Vault ${fmtSats(S.engine.vault.total)}${S.nwc && S.ln.balance !== null ? ' · Lightning ' + fmtSats(S.ln.balance) : ''}`),
+    err, next);
+  layout();
+  if (prefill) inspect();
+}
+
+async function reviewLightning(sh, dest, amountText, unit, back) {
+  let invoice, sats;
+  if (looksLikeLightningAddress(dest)) {
+    sats = parseAmount(amountText, unit);
+    invoice = await invoiceFromLightningAddress(dest, sats);
+  } else if (looksLikeInvoice(dest)) {
+    invoice = dest;
+  } else throw new Error('Enter a Lightning invoice (starts with ln…) or a Lightning address (name@domain).');
+  const inv = decodeInvoice(invoice);
+  if ((inv.network === 'mainnet') !== (S.file.network === 'mainnet')) throw new Error('This invoice is for a different Bitcoin network.');
+  if (inv.expired) throw new Error('This invoice has expired. Ask for a new one.');
+  let payAmount = null;
+  if (inv.amountSats === null) { sats = parseAmount(amountText, unit); payAmount = sats; } else sats = inv.amountSats;
+  const err = h('div');
+  const pay = h('button', { class: 'btn ln', onclick: async () => {
+    err.replaceChildren();
+    const done = busy(pay, 'Paying…');
+    try {
+      const r = await S.nwc.payInvoice(invoice, payAmount);
+      sh.set(h('div', { class: 'stack center' },
+        h('div', { class: 'acct ln' }, h('div', { class: 'dot', style: 'margin:8px auto' }, icon('zap'))),
+        h('h2', null, 'Paid'),
+        h('p', { class: 'muted' }, `${fmtSats(sats)} sent over Lightning${r && r.fees_paid ? ` (fee ${fmtSats(Math.ceil(r.fees_paid / 1000))})` : ''}.`),
+        h('button', { class: 'btn', onclick: () => sh.close() }, 'Done')));
+      setTimeout(() => refresh(false), 1500);
+    } catch (e) { done(); err.append(note('bad', 'Payment failed: ' + e.message)); }
+  } }, icon('zap'), 'Pay now');
+  sh.set(backBtn(back),
+    h('div', { class: 'card' },
+      kv('To', looksLikeLightningAddress(dest) ? dest : inv.payee ? inv.payee.slice(0, 16) + '…' : 'Lightning invoice', true),
+      inv.description ? kv('Note', inv.description) : null,
+      kv('Amount', fmtSats(sats)),
+      kv('Expires', new Date(inv.expiresAt * 1000).toLocaleTimeString())),
+    S.ln.balance !== null && S.ln.balance < sats ? note('warn', 'Your Lightning balance looks too low for this payment.') : null,
+    err, pay);
+}
+
+// ---------- move ----------
+function openMove() {
+  const sh = sheet('Move between live and cold');
+  const unit = settings().unit;
+  let dir = 'to-vault';
+  const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: unit === 'btc' ? '0.01' : '1000000' });
+  let max = false;
+  const maxBtn = h('button', { type: 'button', class: 'btn secondary small', onclick: () => { max = !max; amt.disabled = max; amt.value = max ? 'All available' : ''; } }, 'Max');
+  const fee = feePicker();
+  const err = h('div');
+  const explain = h('div');
+  const upd = () => explain.replaceChildren(dir === 'to-vault'
+    ? note('', `Move savings into the cold vault. Available in live: ${fmtSats(S.engine.live.total)}.`)
+    : note('warn', `Taking coins out of the vault needs your vault password and key file. In the vault: ${fmtSats(S.engine.vault.total)}.`));
+  const next = h('button', { class: 'btn', onclick: async () => {
+    err.replaceChildren();
+    const done = busy(next, 'Preparing…');
+    try {
+      const amount = max ? 0 : parseAmount(amt.value, unit);
+      const plan = await S.engine.plan({ from: dir === 'to-vault' ? 'live' : 'vault', to: dir === 'to-vault' ? 'vault' : 'live', amount, sendMax: max, feeRate: fee.rate() });
+      reviewOnchain(sh, plan, () => openMove());
+    } catch (e) { done(); err.append(note('bad', e.message)); }
+  } }, 'Review');
+  sh.set(seg([{ value: 'to-vault', label: 'Live → Vault', icon: 'shield' }, { value: 'to-live', label: 'Vault → Live', icon: 'wallet' }], dir, (v) => { dir = v; upd(); }),
+    explain, h('label', { class: 'field' }, h('span', null, `Amount (${unit === 'btc' ? 'BTC' : 'sats'})`), h('div', { class: 'input-row' }, amt, maxBtn)),
+    fee.el, err, next);
+  upd();
+}
+
+// ---------- QR scanning ----------
+async function scan() {
+  let stream;
+  const video = h('video', { class: 'scan', playsinline: true, muted: true });
+  const sh = sheet('Scan QR code', () => { if (stream) stream.getTracks().forEach((t) => t.stop()); });
+  sh.set(video, h('p', { class: 'small muted center' }, 'Point the camera at a QR code.'));
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    video.srcObject = stream;
+    await video.play();
+    const det = new window.BarcodeDetector({ formats: ['qr_code'] });
+    const loop = async () => {
+      if (!video.isConnected) return;
+      try {
+        const codes = await det.detect(video);
+        if (codes.length) { const t = codes[0].rawValue; sh.close(); openSend(t); return; }
+      } catch { /* keep trying */ }
+      setTimeout(loop, 250);
+    };
+    loop();
+  } catch (e) { sh.set(note('bad', 'Camera not available: ' + e.message)); }
+}
+
+// ---------- settings ----------
+function openSettings(focus) {
+  const sh = sheet('Settings');
+  const st = settings();
+  const net = getNetwork(S.file.network);
+
+  // Lightning
+  const lnBox = h('div', { class: 'card stack' });
+  const renderLn = () => {
+    if (S.nwc) {
+      const c = parseNwcUri(S.nwcUri);
+      lnBox.replaceChildren(h('h2', null, 'Lightning'),
+        kv('Status', S.ln.error ? 'Not reachable' : 'Connected'),
+        kv('Relay', c.relays[0], true),
+        c.lud16 ? kv('Lightning address', c.lud16) : null,
+        h('button', { class: 'btn secondary', onclick: async () => {
+          S.nwc.close(); S.nwc = null; S.nwcUri = null; S.ln = { balance: null, txs: [], error: null };
+          const s = readSecret(); delete s.nwc; await writeSecret(s); renderLn(); renderHome(); toast('Lightning disconnected');
+        } }, 'Disconnect'));
+    } else {
+      const ta = h('textarea', { class: 'input', rows: 3, placeholder: 'nostr+walletconnect://…', spellcheck: 'false', autocapitalize: 'off' });
+      const err = h('div');
+      const go = h('button', { class: 'btn ln', onclick: async () => {
+        err.replaceChildren();
+        const done = busy(go, 'Connecting…');
+        try {
+          const client = new NwcClient(ta.value);
+          const bal = await client.getBalance();
+          S.nwc = client; S.nwcUri = ta.value.trim(); S.ln.balance = bal; S.ln.error = null;
+          const s = readSecret(); s.nwc = S.nwcUri; await writeSecret(s);
+          renderLn(); renderHome(); toast('Lightning connected');
+          refresh();
+        } catch (e) { done(); err.append(note('bad', e.message)); }
+      } }, icon('zap'), 'Connect');
+      lnBox.replaceChildren(h('h2', null, 'Lightning'),
+        h('p', { class: 'muted small' }, 'Paste a Nostr Wallet Connect link from the Lightning node or wallet you use (for example Alby Hub, Zeus, LNbits or Phoenixd). It is stored encrypted with your wallet password.'),
+        ta, err, go);
+    }
+  };
+  renderLn();
+
+  // Backup
+  const verifyIn = h('input', { type: 'file', class: 'hidden', onchange: async () => {
+    const f = verifyIn.files[0];
+    verifyIn.value = '';
+    if (!f) return;
+    try {
+      const other = parseWalletFile(new TextDecoder().decode(await readFileBytes(f)));
+      if (JSON.stringify(other) === JSON.stringify(S.file)) toast(`${f.name} is a good copy of this wallet`);
+      else if (other.id === S.file.id) toast(`${f.name} belongs to this wallet but differs. Replace it with a fresh copy.`, true);
+      else toast(`${f.name} is a different wallet.`, true);
+    } catch (e) { toast(`${f.name}: ${e.message}`, true); }
+  } });
+  const backup = h('div', { class: 'card stack' }, h('h2', null, 'Backup'),
+    h('p', { class: 'muted small' }, 'Keep copies of the wallet file and the key file in at least two places each. The wallet file never changes, so old copies stay valid.'),
+    h('button', { class: 'btn secondary', onclick: () => { downloadFile(walletFileName(), serializeWalletFile(S.file), 'application/json'); toast('Wallet file saved'); } }, icon('download'), 'Download wallet file'),
+    h('button', { class: 'btn secondary', onclick: () => verifyIn.click() }, icon('check'), 'Check a backup copy'), verifyIn);
+
+  // Display
+  const display = h('div', { class: 'card stack' }, h('h2', null, 'Display'),
+    h('div', { class: 'field' }, h('span', null, 'Units'), seg([{ value: 'sats', label: 'sats' }, { value: 'btc', label: 'BTC' }], st.unit, async (v) => { await saveSetting('unit', v); renderHome(); })),
+    h('div', { class: 'field' }, h('span', null, 'Theme'), seg([{ value: 'system', label: 'System' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }], st.theme, async (v) => { await saveSetting('theme', v); applyTheme(); })));
+
+  // Security
+  const lockSel = h('select', { class: 'input', onchange: async () => { await saveSetting('lockMinutes', Number(lockSel.value)); armLock(); } },
+    [1, 5, 10, 30, 60].map((m) => h('option', { value: m, selected: m === st.lockMinutes }, `${m} minute${m > 1 ? 's' : ''}`)));
+  const security = h('div', { class: 'card stack' }, h('h2', null, 'Security'), h('label', { class: 'field' }, h('span', null, 'Lock after inactivity'), lockSel));
+
+  // Server
+  const srv = h('textarea', { class: 'input', rows: 2, spellcheck: 'false' });
+  srv.value = (st.servers || net.servers).join('\n');
+  const server = h('div', { class: 'card stack' }, h('h2', null, 'Blockchain server'),
+    h('p', { class: 'muted small' }, 'Fidelock reads balances from an Esplora server. For the most privacy, run your own (mempool or electrs) and enter its API address here. One per line; the others are fallbacks.'),
+    srv,
+    h('div', { class: 'btn-row' },
+      h('button', { class: 'btn secondary small', onclick: async () => {
+        const list = srv.value.split(/\s+/).map((s) => s.trim()).filter(Boolean);
+        if (!list.length || !list.every((u) => /^https:\/\/[^\s]+$/.test(u) || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)?$/.test(u))) return toast('Use https:// addresses (http:// only for this computer).', true);
+        await saveSetting('servers', list); S.engine.esplora = new Esplora(list); toast('Server saved'); refresh();
+      } }, 'Save'),
+      h('button', { class: 'btn secondary small', onclick: async () => { await saveSetting('servers', null); srv.value = net.servers.join('\n'); S.engine.esplora = new Esplora(net.servers); toast('Default servers restored'); refresh(); } }, 'Use defaults')));
+
+  // About
+  const about = h('div', { class: 'card' }, kv('Version', VERSION), kv('Network', net.label), kv('Wallet ID', S.file.id, true),
+    kv('Created', new Date(S.file.created * 1000).toLocaleDateString()), kv('Stored', store.kind === 'desktop' ? 'Desktop app data folder' : 'This browser only'));
+
+  // Remove
+  const remove = h('div', { class: 'card stack' }, h('h2', null, 'Remove from this device'),
+    h('p', { class: 'muted small' }, 'Deletes the wallet from this device only. Do this only if you have working backup copies of the wallet file and key file.'),
+    h('button', { class: 'btn danger', onclick: () => confirmRemove() }, 'Remove wallet…'));
+
+  sh.set(focus === 'lightning' ? [lnBox, backup] : [backup, lnBox], display, security, server, about, remove);
+}
+
+function confirmRemove() {
+  const sh = sheet('Remove wallet');
+  const inp = h('input', { class: 'input', placeholder: 'REMOVE' });
+  const err = h('div');
+  sh.set(note('bad', h('b', null, 'Without a backup copy, removing the wallet loses the coins forever. '), 'There is no recovery phrase.'),
+    h('button', { class: 'btn secondary', onclick: () => downloadFile(walletFileName(), serializeWalletFile(S.file), 'application/json') }, icon('download'), 'Download wallet file first'),
+    h('label', { class: 'field' }, h('span', null, 'Type REMOVE to confirm'), inp), err,
+    h('button', { class: 'btn danger', onclick: async () => {
+      if (inp.value.trim() !== 'REMOVE') return err.replaceChildren(note('bad', 'Type REMOVE in capital letters.'));
+      await store.remove('wallet');
+      S.prefs = { settings: S.prefs.settings, secret: null };
+      await savePrefs();
+      lock();
+      S.file = null;
+      route();
+    } }, 'Remove wallet from this device'));
+}
+
+// ---------- start ----------
+if ('serviceWorker' in navigator && store.kind === 'browser' && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+window.addEventListener('beforeunload', () => { if (S.live) lock(); });
+(async () => {
+  try { await loadPrefs(); await route(); } catch (e) {
+    app.replaceChildren(note('bad', 'Fidelock could not start: ' + e.message));
+  }
+})();
+
