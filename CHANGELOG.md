@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.3
+
+* **One password.** New wallets use one strong password for everything: it opens the live
+  wallet, and together with the key file it opens the cold vault. (Wallets made earlier
+  with a separate vault password keep working with it.)
+* **Public keys are refused as key files.** A public key (such as a `.pub` SSH key) is
+  meant to be shared, so it cannot protect a vault. New wallets need a Fidelock key file
+  or a secret file such as a private key.
+* **Bitcoin only:** the Testnet4 and Signet practice networks are no longer offered when
+  creating a wallet.
+* **Amounts in BTC only**, everywhere (app and command line). The sats option is gone.
+* **Opening a wallet shows only `.fidelock` files** in the file picker.
+* **Lightning setup guide:** step-by-step instructions in Settings → Lightning, and
+  [docs/LIGHTNING.md](docs/LIGHTNING.md) for a secure setup with your own node and a budget.
+
 ## 1.0.2
 
 * Fixed: the native window could show only a black screen with some graphics drivers

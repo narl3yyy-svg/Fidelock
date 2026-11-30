@@ -102,3 +102,9 @@ export function u64le(n) {
   new DataView(b.buffer).setBigUint64(0, v, true);
   return b;
 }
+
+// Formats a whole number of sats as BTC with 8 decimals, using exact integer math.
+export function formatBtc(sats) {
+  const v = Math.abs(sats);
+  return `${sats < 0 ? '-' : ''}${Math.floor(v / 1e8)}.${String(v % 1e8).padStart(8, '0')} BTC`;
+}

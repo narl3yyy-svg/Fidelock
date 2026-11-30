@@ -3,18 +3,18 @@
 import { h, icon, toast, note, sheet, closeSheet, copyText, busy, seg } from './ui.js';
 import { openStore, downloadFile, readFileBytes } from './storage.js';
 import { wipe } from './core/bytes.js';
-import { NETWORKS, getNetwork, isValidAddress } from './core/networks.js';
+import { getNetwork, isValidAddress } from './core/networks.js';
 import { Esplora } from './core/esplora.js';
 import { Engine } from './core/engine.js';
 import {
-  createWallet, parseWalletFile, serializeWalletFile, unlockLive, makeKeyfile, keyfileMaterial,
+  createWallet, parseWalletFile, serializeWalletFile, unlockLive, makeKeyfile, keyfileMaterial, newKeyfileMaterial,
   sealPrefs, openPrefs, WrongSecretError, MIN_PASSWORD,
 } from './core/walletfile.js';
 import { NwcClient, parseNwcUri } from './core/nwc.js';
 import { decodeInvoice, looksLikeInvoice, looksLikeLightningAddress, invoiceFromLightningAddress, stripScheme } from './core/lightning.js';
 import { qrSvg } from './core/qr.js';
 
-export const VERSION = '1.0.2';
+export const VERSION = '1.0.3';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -28,32 +28,23 @@ const S = {
   syncing: false, syncError: null, fees: null,
 };
 
-const DEFAULT_SETTINGS = { unit: 'sats', theme: 'system', lockMinutes: 10, servers: null };
-const settings = () => ({ ...DEFAULT_SETTINGS, ...((S.prefs && S.prefs.settings) || {}) });
+const DEFAULT_SETTINGS = { theme: 'system', lockMinutes: 10, servers: null };
+// Amounts are always shown and entered in BTC.
+const settings = () => ({ ...DEFAULT_SETTINGS, ...((S.prefs && S.prefs.settings) || {}), unit: 'btc' });
 
 // ---------- formatting ----------
-function fmtSats(sats, unit = settings().unit, sign = false) {
-  const neg = sats < 0;
+// All amounts are kept as whole sats internally and shown and entered as BTC.
+function fmtSats(sats, _unit, sign = false) {
   const v = Math.abs(sats);
-  let s;
-  if (unit === 'btc') {
-    const whole = Math.floor(v / 1e8), frac = String(v % 1e8).padStart(8, '0');
-    s = `${whole.toLocaleString('en-US')}.${frac} BTC`;
-  } else s = `${v.toLocaleString('en-US')} sats`;
-  return (neg ? '−' : sign && sats > 0 ? '+' : '') + s;
+  const s = `${Math.floor(v / 1e8).toLocaleString('en-US')}.${String(v % 1e8).padStart(8, '0')} BTC`;
+  return (sats < 0 ? '−' : sign && sats > 0 ? '+' : '') + s;
 }
-function parseAmount(text, unit) {
-  const s = String(text).trim().replace(/[,_\s]/g, '');
+function parseAmount(text) {
+  const s = String(text).trim().replace(/[,_\s]/g, '').replace(/btc$/i, '');
   if (!s) throw new Error('Enter an amount.');
-  let sats;
-  if (unit === 'btc') {
-    if (!/^\d+(\.\d{0,8})?$/.test(s)) throw new Error('Enter the amount in BTC, up to 8 decimal places.');
-    const [w, f = ''] = s.split('.');
-    sats = Number(w) * 1e8 + Number(f.padEnd(8, '0'));
-  } else {
-    if (!/^\d+$/.test(s)) throw new Error('Enter a whole number of sats.');
-    sats = Number(s);
-  }
+  if (!/^\d*(\.\d{0,8})?$/.test(s) || s === '.') throw new Error('Enter the amount in BTC, up to 8 decimal places, for example 0.0005.');
+  const [w = '0', f = ''] = s.split('.');
+  const sats = Number(w || '0') * 1e8 + Number(f.padEnd(8, '0'));
   if (!Number.isSafeInteger(sats) || sats <= 0) throw new Error('Enter an amount above zero.');
   if (sats > 21e14) throw new Error('That is more bitcoin than exists.');
   return sats;
@@ -193,7 +184,7 @@ function steps(n, total) { return h('div', { class: 'steps' }, [...Array(total)]
 function backBtn(fn) { return h('button', { class: 'btn link', onclick: fn }, '← Back'); }
 
 function renderCreate() {
-  const draft = { network: 'mainnet', password: '', vaultPassword: '', keyfile: null, keyfileSaved: false, keyfileName: null };
+  const draft = { password: '', keyfile: null, keyfileName: null };
   stepPassword(draft);
 }
 
@@ -201,32 +192,26 @@ function stepPassword(d) {
   const err = h('div');
   const p1 = passwordField('Wallet password');
   const p2 = plainPassword('Repeat wallet password');
-  let network = d.network;
-  const netSeg = seg(Object.values(NETWORKS).map((n) => ({ value: n.name, label: n.label })), network, (v) => { network = v; });
   const next = h('button', { class: 'btn', onclick: () => {
     err.replaceChildren();
     if (p1.input.value.length < MIN_PASSWORD) return err.append(note('bad', `Use at least ${MIN_PASSWORD} characters.`));
     if (p1.input.value !== p2.input.value) return err.append(note('bad', 'The passwords do not match.'));
     if (strength(p1.input.value) < 50) return err.append(note('bad', 'This password is too easy to guess. Add more words or characters.'));
-    d.password = p1.input.value; d.network = network;
+    d.password = p1.input.value;
     stepVault(d);
   } }, 'Continue');
   screen(backBtn(renderWelcome), steps(1, 3),
     h('div', { class: 'stack' },
       h('h1', null, 'Choose a wallet password'),
-      h('p', { class: 'muted' }, 'This opens Fidelock and your live wallet on this device. A long phrase of four or more random words works well.'),
+      h('p', { class: 'muted' }, 'This one password opens Fidelock and your live wallet, and together with your key file it opens the cold vault. A long phrase of four or more random words works well.'),
       p1.el, p2.el,
       note('warn', h('b', null, 'There is no recovery phrase and no reset. '), 'If you forget this password, nobody can open the wallet, including us.'),
-      h('details', null, h('summary', { class: 'small muted' }, 'Advanced: network'), h('div', { class: 'spacer' }), netSeg,
-        h('p', { class: 'small muted', style: 'margin-top:8px' }, 'Use Testnet4 or Signet to practise with coins that have no value.')),
       err, next));
   p1.input.focus();
 }
 
 function stepVault(d) {
   const err = h('div');
-  const p1 = passwordField('Vault password');
-  const p2 = plainPassword('Repeat vault password');
   const kfStatus = h('div');
   const showKf = () => {
     kfStatus.replaceChildren(d.keyfile
@@ -235,7 +220,7 @@ function stepVault(d) {
   };
   const newKf = h('button', { class: 'btn secondary', type: 'button', onclick: () => {
     const kf = makeKeyfile();
-    d.keyfile = kf.material; d.keyfileName = 'fidelock-vault.fidekey'; d.keyfileSaved = true;
+    d.keyfile = kf.material; d.keyfileName = 'fidelock-vault.fidekey';
     downloadFile('fidelock-vault.fidekey', kf.text, 'text/plain');
     showKf();
     toast('Key file saved to your downloads');
@@ -243,26 +228,22 @@ function stepVault(d) {
   const fileIn = h('input', { type: 'file', class: 'hidden', onchange: async () => {
     const f = fileIn.files[0];
     if (!f) return;
-    try { d.keyfile = keyfileMaterial(await readFileBytes(f)); d.keyfileName = f.name; d.keyfileSaved = true; showKf(); } catch (e) { toast(e.message, true); }
+    try { d.keyfile = newKeyfileMaterial(await readFileBytes(f), f.name); d.keyfileName = f.name; showKf(); } catch (e) { d.keyfile = null; showKf(); err.replaceChildren(note('bad', e.message)); }
     fileIn.value = '';
   } });
   const useKf = h('button', { class: 'btn secondary', type: 'button', onclick: () => fileIn.click() }, icon('file'), 'Use my own file');
   showKf();
   const next = h('button', { class: 'btn vault', onclick: async () => {
     err.replaceChildren();
-    if (p1.input.value.length < MIN_PASSWORD) return err.append(note('bad', `Use at least ${MIN_PASSWORD} characters.`));
-    if (p1.input.value !== p2.input.value) return err.append(note('bad', 'The vault passwords do not match.'));
-    if (strength(p1.input.value) < 50) return err.append(note('bad', 'This vault password is too easy to guess.'));
     if (!d.keyfile) return err.append(note('bad', 'Create a key file or choose one.'));
-    d.vaultPassword = p1.input.value;
     const done = busy(next, 'Creating your wallet…');
     try {
-      const file = await createWallet({ network: d.network, password: d.password, vaultPassword: d.vaultPassword, keyfile: d.keyfile });
+      const file = await createWallet({ network: 'mainnet', password: d.password, vaultPassword: d.password, keyfile: d.keyfile });
       await store.put('wallet', serializeWalletFile(file));
       await store.persist();
       S.file = file;
       S.live = await unlockLive(file, d.password);
-      d.password = d.vaultPassword = '';
+      d.password = '';
       wipe(d.keyfile);
       stepBackup();
     } catch (e) { done(); err.append(note('bad', e.message)); }
@@ -270,12 +251,11 @@ function stepVault(d) {
   screen(backBtn(() => stepPassword(d)), steps(2, 3),
     h('div', { class: 'stack' },
       h('h1', null, 'Lock your cold vault'),
-      h('p', { class: 'muted' }, 'Coins in the vault can only leave it with two things together: the vault password and a key file. Keep the key file somewhere else, like a USB stick.'),
-      p1.el, p2.el,
+      h('p', { class: 'muted' }, 'Coins in the vault can only leave it with two things together: your wallet password and a key file. Keep the key file somewhere else, like a USB stick.'),
       h('div', { class: 'field' }, h('span', null, 'Key file'), h('div', { class: 'btn-row' }, newKf, useKf), fileIn),
       kfStatus,
-      h('p', { class: 'small muted' }, 'Your own file can be any file that never changes, such as an SSH private key. If the file ever changes, the vault cannot be opened.'),
-      note('info', 'Use a different vault password from your wallet password. Then someone who learns one of them still cannot touch your savings.'),
+      h('p', { class: 'small muted' }, 'Your own file must be secret and must never change, such as an SSH private key (not a .pub file). If the file ever changes, the vault cannot be opened.'),
+      note('info', 'Keep the key file off this computer, for example on two USB sticks. Then someone who learns your password still cannot touch your savings.'),
       err, next));
 }
 
@@ -285,7 +265,7 @@ function stepBackup() {
   const texts = [
     'I saved the wallet file in at least two places (for example a USB stick and another computer).',
     'I saved the key file in at least two places, apart from the wallet file.',
-    'I understand there is no recovery phrase. My files and my passwords are the only way back in.',
+    'I understand there is no recovery phrase. My files and my password are the only way back in.',
   ];
   const checks = texts.map(() => h('input', { type: 'checkbox', onchange: () => upd() }));
   const labels = checks.map((c, i) => h('label', { class: 'check' }, c, h('span', null, texts[i])));
@@ -301,7 +281,7 @@ function stepBackup() {
   screen(steps(3, 3),
     h('div', { class: 'stack' },
       h('h1', null, 'Back up your wallet'),
-      h('p', { class: 'muted' }, `Your wallet file (${name}) holds both the live wallet and the vault, locked by your passwords. It never changes, so a copy you make today works forever.`),
+      h('p', { class: 'muted' }, `Your wallet file (${name}) holds both the live wallet and the vault, locked by your password (and the vault also by your key file). It never changes, so a copy you make today works forever.`),
       dl, count,
       note('warn', h('b', null, 'Copy both files to at least two safe places. '), 'If this device breaks and you have no copy, the coins are lost. Good places: two USB sticks kept in different rooms, an external drive, another computer you own.'),
       ...labels, go));
@@ -317,10 +297,11 @@ function renderImport(replace = false) {
   const pw = plainPassword('Wallet password', 'current-password');
   let parsed = null;
   const info = h('div');
-  const fileIn = h('input', { type: 'file', accept: '.fidelock,application/json', class: 'hidden', onchange: async () => {
+  const fileIn = h('input', { type: 'file', accept: '.fidelock', class: 'hidden', onchange: async () => {
     err.replaceChildren(); info.replaceChildren();
     const f = fileIn.files[0];
     if (!f) return;
+    if (!/\.fidelock$/i.test(f.name)) { parsed = null; err.append(note('bad', 'Choose a .fidelock wallet file.')); return; }
     try {
       parsed = parseWalletFile(new TextDecoder().decode(await readFileBytes(f)));
       info.append(note('', h('b', null, f.name), ` · ${getNetwork(parsed.network).label} · created ${new Date(parsed.created * 1000).toLocaleDateString()}`));
@@ -547,7 +528,7 @@ function receiveLightning() {
     } catch (e) { out.append(note('bad', e.message)); }
     done();
   } }, 'Create invoice');
-  return h('div', { class: 'stack' }, h('label', { class: 'field' }, h('span', null, `Amount (${unit === 'btc' ? 'BTC' : 'sats'})`), amt),
+  return h('div', { class: 'stack' }, h('label', { class: 'field' }, h('span', null, 'Amount (BTC)'), amt),
     h('label', { class: 'field' }, h('span', null, 'Note'), memo), go, out);
 }
 
@@ -573,7 +554,7 @@ function feePicker(onChange) {
 }
 
 function vaultAuth() {
-  const pw = plainPassword('Vault password', 'off');
+  const pw = plainPassword('Wallet password', 'off');
   let material = null;
   const name = h('span', { class: 'small muted' }, 'No key file chosen');
   const fileIn = h('input', { type: 'file', class: 'hidden', onchange: async () => {
@@ -583,7 +564,7 @@ function vaultAuth() {
     fileIn.value = '';
   } });
   const el = h('div', { class: 'stack' },
-    note('', h('b', null, 'Cold vault. '), 'Enter your vault password and choose your key file to approve this.'),
+    note('', h('b', null, 'Cold vault. '), 'Enter your wallet password and choose your key file to approve this. (Wallets made before version 1.0.3 may have a separate vault password: use that one.)'),
     pw.el,
     h('div', { class: 'field' }, h('span', null, 'Key file'),
       h('div', { class: 'input-row' }, h('button', { type: 'button', class: 'btn secondary small', onclick: () => fileIn.click() }, icon('key'), 'Choose key file'), name), fileIn));
@@ -624,7 +605,7 @@ function reviewOnchain(sh, plan, back) {
       kv('To', dest, plan.to !== 'live' && plan.to !== 'vault'),
       kv('From', plan.from === 'vault' ? 'Cold vault' : 'Live wallet'),
       kv('Amount', fmtSats(plan.amount)),
-      kv('Network fee', `${fmtSats(plan.fee)} (${Math.ceil(plan.fee / plan.vsize)} sat/vB)`),
+      kv('Network fee', `${fmtSats(plan.fee)} · ${Math.ceil(plan.fee / plan.vsize)} sat/vB`),
       kv('Total', fmtSats(plan.amount + plan.fee))),
     pct > 0.1 ? note('warn', `The fee is ${Math.round(pct * 100)}% of the amount. Consider sending a larger amount or a slower fee.`) : null,
     plan.fee / plan.vsize > 150 ? note('warn', `This fee rate (${Math.ceil(plan.fee / plan.vsize)} sat/vB) is unusually high. Go back and pick a lower or custom fee unless you are sure.`) : null,
@@ -653,7 +634,7 @@ function openSend(prefill = '') {
   const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: unit === 'btc' ? '0.001' : '50000' });
   let max = false;
   const maxBtn = h('button', { type: 'button', class: 'btn secondary small', onclick: () => { max = !max; amt.disabled = max; amt.value = max ? 'All available' : ''; maxBtn.classList.toggle('on', max); } }, 'Max');
-  const amtField = h('label', { class: 'field' }, h('span', null, `Amount (${unit === 'btc' ? 'BTC' : 'sats'})`), h('div', { class: 'input-row' }, amt, maxBtn));
+  const amtField = h('label', { class: 'field' }, h('span', null, 'Amount (BTC)'), h('div', { class: 'input-row' }, amt, maxBtn));
   const fee = feePicker();
   const info = h('div');
   const err = h('div');
@@ -771,7 +752,7 @@ function openMove() {
   const explain = h('div');
   const upd = () => explain.replaceChildren(dir === 'to-vault'
     ? note('', `Move savings into the cold vault. Available in live: ${fmtSats(S.engine.live.total)}.`)
-    : note('warn', `Taking coins out of the vault needs your vault password and key file. In the vault: ${fmtSats(S.engine.vault.total)}.`));
+    : note('warn', `Taking coins out of the vault needs your wallet password and key file. In the vault: ${fmtSats(S.engine.vault.total)}.`));
   const next = h('button', { class: 'btn', onclick: async () => {
     err.replaceChildren();
     const done = busy(next, 'Preparing…');
@@ -782,7 +763,7 @@ function openMove() {
     } catch (e) { done(); err.append(note('bad', e.message)); }
   } }, 'Review');
   sh.set(seg([{ value: 'to-vault', label: 'Live → Vault', icon: 'shield' }, { value: 'to-live', label: 'Vault → Live', icon: 'wallet' }], dir, (v) => { dir = v; upd(); }),
-    explain, h('label', { class: 'field' }, h('span', null, `Amount (${unit === 'btc' ? 'BTC' : 'sats'})`), h('div', { class: 'input-row' }, amt, maxBtn)),
+    explain, h('label', { class: 'field' }, h('span', null, 'Amount (BTC)'), h('div', { class: 'input-row' }, amt, maxBtn)),
     fee.el, err, next);
   upd();
 }
@@ -844,15 +825,24 @@ function openSettings(focus) {
           refresh();
         } catch (e) { done(); err.append(note('bad', e.message)); }
       } }, icon('zap'), 'Connect');
+      const guide = h('details', null, h('summary', { class: 'small' }, 'How to set this up safely'),
+        h('ol', { class: 'small muted', style: 'padding-left:18px;margin:10px 0 0' },
+          h('li', null, 'Run your own Lightning node with Alby Hub (free, open source). Back up its own recovery phrase on paper.'),
+          h('li', null, 'In Alby Hub, open App Connections and add a connection named Fidelock.'),
+          h('li', null, 'Give it a spending budget, for example a monthly limit. Allow only: send payments, create invoices, read balance, read history.'),
+          h('li', null, 'Copy the link that starts with nostr+walletconnect:// and paste it here.'),
+          h('li', null, 'Treat that link like a password. If it ever leaks, delete the connection in Alby Hub and make a new one.')),
+        h('p', { class: 'small', style: 'margin-top:8px' },
+          h('a', { href: 'https://github.com/narl3yyy-svg/Fidelock/blob/main/docs/LIGHTNING.md', target: '_blank', rel: 'noopener noreferrer' }, 'Read the full guide')));
       lnBox.replaceChildren(h('h2', null, 'Lightning'),
-        h('p', { class: 'muted small' }, 'Paste a Nostr Wallet Connect link from the Lightning node or wallet you use (for example Alby Hub, Zeus, LNbits or Phoenixd). It is stored encrypted with your wallet password.'),
-        ta, err, go);
+        h('p', { class: 'muted small' }, 'Connect your own Lightning node for instant payments. Keep only spending money on Lightning; savings belong in the cold vault. The link is stored encrypted with your wallet password.'),
+        guide, ta, err, go);
     }
   };
   renderLn();
 
   // Backup
-  const verifyIn = h('input', { type: 'file', class: 'hidden', onchange: async () => {
+  const verifyIn = h('input', { type: 'file', accept: '.fidelock', class: 'hidden', onchange: async () => {
     const f = verifyIn.files[0];
     verifyIn.value = '';
     if (!f) return;
@@ -870,7 +860,6 @@ function openSettings(focus) {
 
   // Display
   const display = h('div', { class: 'card stack' }, h('h2', null, 'Display'),
-    h('div', { class: 'field' }, h('span', null, 'Units'), seg([{ value: 'sats', label: 'sats' }, { value: 'btc', label: 'BTC' }], st.unit, async (v) => { await saveSetting('unit', v); renderHome(); })),
     h('div', { class: 'field' }, h('span', null, 'Theme'), seg([{ value: 'system', label: 'System' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }], st.theme, async (v) => { await saveSetting('theme', v); applyTheme(); })));
 
   // Security

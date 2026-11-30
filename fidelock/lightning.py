@@ -17,6 +17,7 @@ from .crypto import (sha256, hmac_sha256, hkdf_extract, hkdf_expand, chacha20, e
                      aes_cbc_encrypt, aes_cbc_decrypt)
 from .secp256k1 import schnorr_sign, schnorr_public_key, schnorr_verify, ecdh_x, is_valid_private_key
 from .encoding import bech32_decode, convert_bits
+from .tx import format_btc
 
 
 # ---------- NIP-44 v2 ----------
@@ -393,7 +394,7 @@ def invoice_from_lightning_address(address, sats, comment=""):
         raise ValueError("This Lightning address does not accept payments.")
     msat = sats * 1000
     if not meta["minSendable"] <= msat <= meta["maxSendable"]:
-        raise ValueError(f"This address accepts {-(-meta['minSendable'] // 1000)} to {meta['maxSendable'] // 1000} sats.")
+        raise ValueError(f"This address accepts {format_btc(-(-meta['minSendable'] // 1000))} to {format_btc(meta['maxSendable'] // 1000)}.")
     cb = urllib.parse.urlparse(meta["callback"])
     if cb.scheme != "https":
         raise ValueError("The Lightning address uses an insecure callback.")

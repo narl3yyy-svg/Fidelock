@@ -5,7 +5,7 @@
 | Threat | Protection |
 |---|---|
 | Someone copies your wallet file | Both sections are encrypted (XChaCha20-Poly1305, keys from PBKDF2-HMAC-SHA512 with 600,000 iterations). Without the passwords the file is useless. |
-| Someone learns your wallet password | They can spend the **live** wallet only. The vault also needs the vault password and the key file. |
+| Someone learns your password | They can spend the **live** wallet only. The vault also needs the key file. |
 | Someone steals your unlocked laptop | Fidelock locks itself after a few minutes of inactivity (you choose). The vault stays locked: its key is only decrypted for the moment you approve a vault payment, then wiped. |
 | A damaged or edited wallet file | Every section is authenticated. Any change is detected and refused, never silently accepted. |
 | A broken or dishonest blockchain server | It cannot move coins. Fee estimates are clamped, unusual fees are flagged, and you confirm every payment. A transaction is only reported as sent if a server returns its exact id. |
@@ -16,9 +16,11 @@
 ## Your part
 
 * There is **no recovery phrase**. Keep at least two copies of the wallet file and two
-  copies of the key file, stored apart. Write your passwords down and keep them safe.
-* Use long passwords (four or more random words work well), and a different one for the vault.
-* Keep the key file off the computer you use every day.
+  copies of the key file, stored apart. Write your password down and keep it safe.
+* Use a long password (four or more random words work well).
+* Keep the key file off the computer you use every day, and never use a public key
+  (such as a `.pub` file) as the key file: Fidelock refuses them for new wallets.
+* Give your Lightning connection a budget (see docs/LIGHTNING.md).
 * Test with a small amount first.
 
 ## Cryptography

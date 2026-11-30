@@ -19,7 +19,7 @@ Linux · macOS (Apple silicon) · Windows · Android
 Fidelock keeps two kinds of bitcoin in one wallet:
 
 * a **live wallet** for everyday coins you can send or receive at any moment, and
-* a **cold vault** for savings, which can only be moved with a **vault password and a key file together**.
+* a **cold vault** for savings, which can only be moved with **your password and a key file together**.
 
 There is no account, no cloud, no tracking and no recovery service. Your wallet is a single
 encrypted file that you copy to places you trust. The code has **zero third-party
@@ -32,11 +32,12 @@ for as long as browsers and Python do.
 | | |
 |---|---|
 | 🟠 **Live wallet** | Native SegWit (`bc1q…`) addresses, a fresh address for every payment, fee presets with a custom option, send-max, and Replace-By-Fee enabled. |
-| 🔵 **Cold vault** | A separate key that is double-locked: the vault password **and** a key file (a Fidelock key file or any file that never changes, such as an SSH private key). Anyone can deposit; nothing leaves without both. |
-| ⚡ **Lightning** | Instant payments through your own Lightning node or wallet using Nostr Wallet Connect: pay invoices and Lightning addresses, create invoices, see your balance. |
+| 🔵 **Cold vault** | A separate key that is double-locked: your password **and** a key file (a Fidelock key file, or a secret file that never changes such as an SSH *private* key; public keys are refused). Anyone can deposit; nothing leaves without both. |
+| ⚡ **Lightning** | Instant payments through your own Lightning node using Nostr Wallet Connect, limited by a budget you set: pay invoices and Lightning addresses, create invoices, see your balance. [Setup guide](docs/LIGHTNING.md). |
 | 🗂 **One file, forever** | The wallet file never changes after it is created, so a copy you make today still works in ten years. |
 | 🖥 **Everywhere** | A native desktop app and command line for Linux, a Mac app, and the same app in any modern browser for Windows and Android (installable to the home screen and works offline). |
 | 🪶 **Lightweight** | About 170 KB for the whole app. No background service, no blockchain download. It starts in a second. |
+| ₿ **BTC everywhere** | Every amount is shown and entered in BTC, to 8 decimal places. |
 | 🔒 **Private by design** | Nothing is sent anywhere except blockchain lookups to the server you choose (you can run your own) and Lightning messages to the relay in your connection link. |
 
 ## Install
@@ -112,7 +113,7 @@ Save your wallet file and key file to other places as soon as you create the wal
 ## How it works
 
 ```
-                     wallet password                  vault password + key file
+                        password                         password + key file
                            │                                      │
    ┌───────────────────────▼─────────────┐    ┌──────────────────▼────────────────┐
    │ LIVE WALLET                         │    │ COLD VAULT                        │
@@ -130,15 +131,18 @@ Save your wallet file and key file to other places as soon as you create the wal
   is encrypted on its own with XChaCha20-Poly1305.
 * The vault's *public* key sits inside the live section, so Fidelock can show the vault's
   balance and give you deposit addresses without the key file.
-* To move coins out of the vault, Fidelock needs the vault password and the key file
-  at the same moment. The key that decrypts the vault is derived from both. Without the
-  key file, even the correct password cannot open it, and the reverse is also true.
+* You choose **one strong password**. It opens the live wallet. To move coins out of the
+  vault, Fidelock needs that password **and** the key file at the same moment: the key
+  that decrypts the vault is derived from both. Without the key file, even the correct
+  password cannot open it, and the reverse is also true.
+* The key file must be secret. Fidelock refuses public keys (such as `.pub` files), because
+  public keys are meant to be shared.
 * Keep the key file on a USB stick in a drawer. Then a thief who gets your laptop **and**
-  your passwords still cannot touch your savings.
+  your password still cannot touch your savings.
 
 ## Backups
 
-There is **no recovery phrase**. Your files and your passwords are the only way back in.
+There is **no recovery phrase**. Your files and your password are the only way back in.
 That makes backups the most important thing you do:
 
 1. **Wallet file** (`fidelock-wallet-….fidelock`): copy it to **at least two places**, for
@@ -146,7 +150,7 @@ That makes backups the most important thing you do:
    It is encrypted, so a copy on a USB stick is safe if the stick is lost.
 2. **Key file** (`fidelock-vault.fidekey`): copy it to **at least two places**, *kept apart
    from the wallet file*.
-3. **Passwords:** write them down and store them somewhere safe and separate.
+3. **Password:** write it down and store it somewhere safe and separate.
 
 The wallet file never changes, so your copies never go out of date. To check that a copy
 still works:
@@ -163,32 +167,38 @@ fidelock backup /media/usb1 /media/usb2
 ## Lightning
 
 Fidelock does not run a Lightning node itself. A node has to stay online around the clock,
-which no lightweight wallet can do. Instead it connects to the node or Lightning wallet you
-already use through **Nostr Wallet Connect** (NWC), an open standard supported by Alby Hub,
-Zeus, LNbits, Phoenixd, Core Lightning and others.
+which no lightweight wallet can do. Instead it connects to **your own** Lightning node
+through **Nostr Wallet Connect** (NWC), with a spending budget you set on the node.
 
-1. In your Lightning wallet, create a *Wallet Connect* connection and copy its
-   `nostr+walletconnect://…` link.
-2. In Fidelock: Settings → Lightning → paste → **Connect** (or `fidelock lightning connect`).
+The short version (full walkthrough in **[docs/LIGHTNING.md](docs/LIGHTNING.md)**):
 
-The link is stored encrypted with your wallet password. Messages to your node are
-end-to-end encrypted (NIP-44, with NIP-04 for older wallets) and signed (BIP340).
+1. Run your own node with [Alby Hub](https://github.com/getAlby/hub) (free, open source,
+   self-custodial) and back up its own recovery phrase.
+2. In Alby Hub, add an **App Connection** named *Fidelock* with a **budget** and only the
+   permissions Fidelock needs.
+3. Copy its `nostr+walletconnect://` link and paste it into Fidelock: Settings → Lightning
+   → **Connect**.
+
+The link is stored encrypted with your wallet password and never goes into your wallet
+file. Messages to your node are end-to-end encrypted (NIP-44, with NIP-04 for older
+wallets) and signed (BIP340). Keep only spending money on Lightning; savings belong in the
+cold vault.
 
 ## Command line
 
 ```bash
-fidelock create                        # new wallet (asks for passwords, writes a key file)
+fidelock create                        # new wallet (asks for a password, writes a key file)
 fidelock backup /media/usb1 /media/usb2
 fidelock balance
 fidelock receive                       # live wallet address
 fidelock receive --vault               # cold vault address
-fidelock send bc1q… 50000              # amounts: 50000 (sats), 0.0005btc, or max
+fidelock send bc1q… 0.0005             # amounts are in BTC, or max
 fidelock send bc1q… max --fee fast     # fee: fast, normal, slow, or sat/vB
-fidelock move to-vault 0.01btc         # live → vault
-fidelock move to-live 200000 --keyfile /media/usb/fidelock-vault.fidekey
+fidelock move to-vault 0.01            # live → vault
+fidelock move to-live 0.002 --keyfile /media/usb/fidelock-vault.fidekey
 fidelock send lnbc…                    # pay a Lightning invoice
-fidelock send alice@example.com 2100   # pay a Lightning address
-fidelock lightning invoice 10000 "coffee"
+fidelock send alice@example.com 0.00002   # pay a Lightning address
+fidelock lightning invoice 0.0001 "coffee"
 fidelock history
 fidelock server https://my-node.local:3002/api   # use your own Esplora / mempool server
 fidelock gui                           # open the desktop app (--browser for a browser window)
@@ -225,6 +235,7 @@ fidelock/         Python: command line, desktop app, native window, wallet core
 tests/            test suites and official test vectors
 docs/FORMAT.md    complete wallet-file specification
 docs/HOSTING.md   hosting the web app (for example on narl3y.bid)
+docs/LIGHTNING.md setting up Lightning safely
 install.sh        desktop app for Linux        run.sh      web app for Linux
 installmac.sh     desktop app for macOS        runmac.sh   web app for macOS
 uninstall.sh      removes the desktop app (keeps your wallet)

@@ -1,7 +1,7 @@
 // Native SegWit (P2WPKH) transactions: coin selection, BIP143 signing, serialization.
 // No dependencies.
 
-import { concat, hexToBytes, bytesToHex, u32le, u64le, equalBytes } from './bytes.js';
+import { concat, hexToBytes, bytesToHex, u32le, u64le, equalBytes, formatBtc } from './bytes.js';
 import { sha256d, hash160 } from './hash.js';
 import { ecdsaSign, ecdsaVerify, signatureToDER, getPublicKey } from './secp256k1.js';
 import { p2wpkhScript } from './networks.js';
@@ -77,7 +77,7 @@ export function estimateVsize(nInputs, outputScripts) {
 }
 
 function checkAmount(v, what) {
-  if (!Number.isSafeInteger(v) || v <= 0) throw new Error(`${what} must be a whole number of sats above zero`);
+  if (!Number.isSafeInteger(v) || v <= 0) throw new Error(`${what} must be above zero`);
 }
 
 // Chooses coins and builds an unsigned transaction.
@@ -100,7 +100,7 @@ export function buildTransaction({ utxos, recipient, feeRate, changeScript, send
     outputs = [{ script: recipient.script, value: amount }];
   } else {
     checkAmount(recipient.value, 'Amount');
-    if (recipient.value < dust) throw new Error(`The amount is below the network minimum of ${dust} sats.`);
+    if (recipient.value < dust) throw new Error(`The amount is below the network minimum of ${formatBtc(dust)}.`);
     selected = [];
     let total = 0;
     let done = false;

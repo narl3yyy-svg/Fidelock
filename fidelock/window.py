@@ -81,6 +81,18 @@ def run(url, port, icon_path=None):
         def createWindow(self, _type):
             return ExternalPage(profile, self)
 
+        def chooseFiles(self, mode, old_files, accepted):
+            # Opening a wallet shows .fidelock files only. A key file can be any file
+            # (for example an SSH private key), so that picker shows everything.
+            start = os.path.expanduser("~")
+            if any(str(a).lower() == ".fidelock" for a in accepted):
+                path, _ = QFileDialog.getOpenFileName(win, "Open a Fidelock wallet file", start, "Fidelock wallet (*.fidelock)")
+                if path and not path.lower().endswith(".fidelock"):
+                    return []
+            else:
+                path, _ = QFileDialog.getOpenFileName(win, "Choose your key file", start, "All files (*)")
+            return [path] if path else []
+
         def javaScriptConsoleMessage(self, level, message, line, source):
             if os.environ.get("FIDELOCK_DEBUG"):
                 print(f"[page] {message} ({source}:{line})", file=sys.stderr)

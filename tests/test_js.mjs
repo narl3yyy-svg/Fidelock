@@ -220,6 +220,17 @@ await test('key file survives line-ending changes; other files work as key files
   eq(W.keyfileMaterial(ssh).length, 32);
   let threw = false; try { W.keyfileMaterial(utf8('short')); } catch { threw = true; } ok(threw, 'tiny file rejected');
 });
+await test('public keys are refused as new key files', () => {
+  const pubs = ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPwTVgtylF4zN0hInZLKozqTw6+UeqkEVvzKnmDJnslp me@pc\n',
+    'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 user@host with enough length to pass\n',
+    '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\n-----END PUBLIC KEY-----\n'];
+  for (const p of pubs) { let threw = false; try { W.newKeyfileMaterial(utf8(p)); } catch (e) { threw = /public key/.test(e.message); } ok(threw, 'refused: ' + p.slice(0, 20)); }
+  let threw = false; try { W.newKeyfileMaterial(randomBytes(64), 'id_ed25519.pub'); } catch { threw = true; } ok(threw, '.pub name refused');
+  const priv = utf8('-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----\n');
+  eq(hx(W.newKeyfileMaterial(priv, 'id_ed25519')), hx(W.keyfileMaterial(priv)), 'private key accepted');
+  eq(hx(W.newKeyfileMaterial(utf8(keyfile.text), 'fidelock-vault.fidekey')), hx(keyfile.material), 'fidekey accepted');
+  eq(B.formatBtc(294), '0.00000294 BTC'); eq(B.formatBtc(2100000000000000), '21000000.00000000 BTC'); eq(B.formatBtc(-150000000), '-1.50000000 BTC');
+});
 await test('tampered wallet files are rejected', async () => {
   const t = JSON.parse(W.serializeWalletFile(wallet));
   t.network = 'mainnet'; // changes the authenticated data

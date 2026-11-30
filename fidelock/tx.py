@@ -14,6 +14,12 @@ CHANGE_DUST = 546
 _DUST = {"p2pkh": 546, "p2sh": 540, "p2wpkh": 294, "p2wsh": 330, "p2tr": 330, "witness": 330}
 
 
+def format_btc(sats):
+    """Whole sats as BTC with 8 decimals (exact integer math)."""
+    v = abs(sats)
+    return f"{'-' if sats < 0 else ''}{v // 100_000_000}.{v % 100_000_000:08d} BTC"
+
+
 def dust_limit(kind):
     return _DUST.get(kind, 546)
 
@@ -76,7 +82,7 @@ def estimate_vsize(n_inputs, output_scripts):
 
 def _check_amount(v, what):
     if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
-        raise ValueError(f"{what} must be a whole number of sats above zero")
+        raise ValueError(f"{what} must be above zero")
 
 
 def build_transaction(utxos, recipient, fee_rate, change_script, send_max=False, locktime=0):
@@ -100,7 +106,7 @@ def build_transaction(utxos, recipient, fee_rate, change_script, send_max=False,
     else:
         _check_amount(recipient["value"], "Amount")
         if recipient["value"] < dust:
-            raise ValueError(f"The amount is below the network minimum of {dust} sats.")
+            raise ValueError(f"The amount is below the network minimum of {format_btc(dust)}.")
         selected, total, outputs = [], 0, None
         for u in ordered:
             selected.append(u)

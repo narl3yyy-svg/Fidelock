@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import time
 
 from .crypto import (random_bytes, sha256, hmac_sha256, pbkdf2_sha512, equal,
@@ -90,6 +91,26 @@ def keyfile_material(data: bytes) -> bytes:
     if len(data) < 32:
         raise ValueError("This file is too small to be a key file. Use a Fidelock key file or an SSH private key.")
     return sha256(b"fidelock-keyfile-v1:" + data)
+
+
+_PUBLIC_KEY_PATTERNS = [
+    re.compile(r"^(ssh-(rsa|dss|ed25519|ed448)|ecdsa-sha2-[a-z0-9-]+|sk-(ssh|ecdsa)-\S+) AAAA", re.M),
+    re.compile(r"-----BEGIN (SSH2 |RSA |EC )?PUBLIC KEY-----"),
+    re.compile(r"-----BEGIN CERTIFICATE-----"),
+    re.compile(r"-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+]
+
+
+def new_keyfile_material(data: bytes, name: str = "") -> bytes:
+    """Like keyfile_material, but refuses public keys (used when creating a wallet)."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if re.search(r"\.(pub|crt|cer|asc)$", name, re.I) or (text is not None and any(p.search(text) for p in _PUBLIC_KEY_PATTERNS)):
+        raise ValueError("This is a public key. Public keys are meant to be shared, so they cannot protect your vault. "
+                         "Create a Fidelock key file, or use a private key file instead.")
+    return keyfile_material(data)
 
 
 def keyfile_id(material):

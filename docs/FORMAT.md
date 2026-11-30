@@ -10,7 +10,7 @@ A wallet holds two independent 32-byte random seeds:
 | Section | Opened with | Holds |
 |---|---|---|
 | `live` | wallet password | the live seed, and the vault's watch-only account key |
-| `vault` | vault password **and** key file | the vault seed |
+| `vault` | password **and** key file | the vault seed |
 
 Both seeds use standard BIP32 derivation with the BIP84 (native SegWit, P2WPKH) account
 path `m/84'/c'/0'`, where `c` is `0` for mainnet and `1` for testnet and signet. Receive
@@ -80,6 +80,9 @@ The decrypted live section is JSON:
 watch-only balances and deposit addresses.
 
 ### Vault key
+
+Since Fidelock 1.0.3 the vault password is the wallet password. Older wallets may use a
+separate vault password; the format is the same.
 
 ```
 pass_key   = PBKDF2-HMAC-SHA512(vault_password_utf8_NFC, vault_salt, iterations, 32 bytes)

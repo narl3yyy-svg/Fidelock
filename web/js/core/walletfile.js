@@ -73,6 +73,23 @@ export function keyfileMaterial(bytes) {
   return sha256(concat(utf8('fidelock-keyfile-v1:'), bytes));
 }
 
+// Public keys are made to be shared, so they can never protect a vault. Used when a
+// new wallet is created (older wallets made with such a file still open normally).
+const PUBLIC_KEY_PATTERNS = [
+  /^(ssh-(rsa|dss|ed25519|ed448)|ecdsa-sha2-[a-z0-9-]+|sk-(ssh|ecdsa)-[^ ]+) AAAA/m,
+  /-----BEGIN (SSH2 |RSA |EC )?PUBLIC KEY-----/,
+  /-----BEGIN CERTIFICATE-----/,
+  /-----BEGIN PGP PUBLIC KEY BLOCK-----/,
+];
+export function newKeyfileMaterial(bytes, name = '') {
+  let text = null;
+  try { text = fromUtf8(bytes); } catch { /* binary file */ }
+  if (/\.(pub|crt|cer|asc)$/i.test(name) || (text && PUBLIC_KEY_PATTERNS.some((re) => re.test(text)))) {
+    throw new Error('This is a public key. Public keys are meant to be shared, so they cannot protect your vault. Create a Fidelock key file, or use a private key file instead.');
+  }
+  return keyfileMaterial(bytes);
+}
+
 export const keyfileId = (material) => bytesToHex(sha256(concat(utf8('fidelock-keyfile-id:'), material))).slice(0, 8);
 
 function vaultKey(passKey, material) {

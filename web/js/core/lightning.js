@@ -2,7 +2,7 @@
 // No dependencies.
 
 import { bech32Decode, convertBits } from './encoding.js';
-import { bytesToHex, fromUtf8 } from './bytes.js';
+import { bytesToHex, fromUtf8, formatBtc } from './bytes.js';
 
 const PREFIXES = { bc: 'mainnet', tb: 'testnet', tbs: 'signet', bcrt: 'regtest' };
 
@@ -65,7 +65,7 @@ export async function invoiceFromLightningAddress(address, sats, comment = '') {
   if (meta.tag !== 'payRequest' || typeof meta.callback !== 'string') throw new Error('This Lightning address does not accept payments.');
   const msat = sats * 1000;
   if (msat < meta.minSendable || msat > meta.maxSendable) {
-    throw new Error(`This address accepts ${Math.ceil(meta.minSendable / 1000)} to ${Math.floor(meta.maxSendable / 1000)} sats.`);
+    throw new Error(`This address accepts ${formatBtc(Math.ceil(meta.minSendable / 1000))} to ${formatBtc(Math.floor(meta.maxSendable / 1000))}.`);
   }
   const cb = new URL(meta.callback);
   if (cb.protocol !== 'https:') throw new Error('The Lightning address uses an insecure callback.');

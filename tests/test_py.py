@@ -242,6 +242,22 @@ def wallet_create_unlock_vault():
     WALLET.update(f=f, mat=mat, live=live)
 
 
+@test
+def public_keys_refused_and_btc_amounts():
+    for pub in [b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPwTVgtylF4zN0hInZLKozqTw6+UeqkEVvzKnmDJnslp me@pc\n",
+                b"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\n-----END PUBLIC KEY-----\n"]:
+        raises(lambda: W.new_keyfile_material(pub), "public key")
+    raises(lambda: W.new_keyfile_material(os.urandom(64), "id_ed25519.pub"), "public key")
+    priv = b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n-----END OPENSSH PRIVATE KEY-----\n"
+    eq(W.new_keyfile_material(priv, "id_ed25519"), W.keyfile_material(priv))
+    from fidelock.cli import parse_amount, sats, Fail
+    eq(parse_amount("0.0005"), 50000); eq(parse_amount("1"), 100_000_000); eq(parse_amount(".5btc"), 50_000_000)
+    eq(parse_amount("max"), None); eq(sats(294), "0.00000294 BTC"); eq(sats(-150_000_000), "-1.50000000 BTC")
+    for bad in ("0", "0.000000001", "abc", "1.2.3", ""):
+        raises(lambda: parse_amount(bad))
+    eq(T.format_btc(2_100_000_000_000_000), "21000000.00000000 BTC")
+
+
 class FakeChain:
     def __init__(self):
         self.addrs, self.txmap, self.sent = {}, {}, []

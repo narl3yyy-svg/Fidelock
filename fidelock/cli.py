@@ -13,7 +13,7 @@ from .engine import Engine
 from .lightning import NwcClient, decode_invoice, looks_like_invoice, looks_like_lightning_address, invoice_from_lightning_address, parse_nwc_uri
 from .store import wallet_path, read_text, atomic_write, set_aside, load_prefs, save_prefs, copy_verified, data_dir
 from .walletfile import (create_wallet, parse_wallet_file, serialize_wallet_file, unlock_live, make_keyfile,
-                         keyfile_material, seal_prefs, open_prefs, WrongSecretError, MIN_PASSWORD)
+                         keyfile_material, new_keyfile_material, seal_prefs, open_prefs, WrongSecretError, MIN_PASSWORD)
 
 USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
@@ -35,30 +35,27 @@ class Fail(Exception):
 
 
 def sats(n, sign=False):
-    s = f"{abs(n):,} sats"
+    """Formats a whole number of sats as BTC (Fidelock shows all amounts in BTC)."""
+    v = abs(n)
+    s = f"{v // 100_000_000}.{v % 100_000_000:08d} BTC"
     return ("-" if n < 0 else "+" if sign and n > 0 else "") + s
 
 
 def parse_amount(text):
+    """Amounts are in BTC: 0.0005, 0.0005btc, or max. Returns sats, or None for max."""
     t = text.strip().lower().replace(",", "").replace("_", "").replace(" ", "")
     if t == "max":
         return None
     if t.endswith("btc"):
-        num = t[:-3]
-        if not num or not all(ch.isdigit() or ch == "." for ch in num) or num.count(".") > 1 or len(num.partition(".")[2]) > 8:
-            raise Fail("Write BTC amounts like 0.001btc (up to 8 decimal places).")
-        whole, _, frac = num.partition(".")
-        v = int(whole or "0") * 100_000_000 + int(frac.ljust(8, "0") or "0")
-    else:
-        if t.endswith("sats"):
-            t = t[:-4]
-        elif t.endswith("sat"):
-            t = t[:-3]
-        if not t.isdigit():
-            raise Fail("Write amounts as whole sats (50000), as BTC with a suffix (0.0005btc), or as max.")
-        v = int(t)
+        t = t[:-3]
+    whole, dot, frac = t.partition(".")
+    if not t or t == "." or not (whole or frac) or not (whole.isdigit() or whole == "") or not (frac.isdigit() or frac == "") or len(frac) > 8:
+        raise Fail("Write amounts in BTC with up to 8 decimal places, for example 0.0005, or write max.")
+    v = int(whole or "0") * 100_000_000 + int(frac.ljust(8, "0") or "0")
     if v <= 0:
         raise Fail("The amount must be above zero.")
+    if v > 21_000_000 * 100_000_000:
+        raise Fail("That is more bitcoin than exists.")
     return v
 
 
@@ -165,15 +162,19 @@ def read_keyfile(path):
 def cmd_create(ctx, a):
     if os.path.exists(ctx.path):
         raise Fail(f"A wallet already exists at {ctx.path}. Use --wallet to create another one elsewhere.")
-    net = get_network(a.network)
-    print(bold("Create a Fidelock wallet") + (f"  [{net['label']}]" if net["name"] != "mainnet" else ""))
-    print("There is no recovery phrase. Your wallet file, key file and passwords are the only way in.\n")
-    pw = ask_password("Wallet password (opens the live wallet): ", confirm=True, check_length=True)
-    vpw = ask_password("Vault password (different from the wallet password): ", confirm=True, check_length=True)
-    if vpw == pw:
-        print(orange("The vault password is the same as the wallet password. A different one is safer."))
+    net = get_network("mainnet")
+    print(bold("Create a Fidelock wallet"))
+    print("There is no recovery phrase. Your wallet file, key file and password are the only way in.")
+    print("The password opens the live wallet; the password plus the key file opens the cold vault.\n")
     if a.keyfile:
-        material = read_keyfile(a.keyfile)
+        path = os.path.expanduser(a.keyfile)
+        try:
+            with open(path, "rb") as fh:
+                material = new_keyfile_material(fh.read(), os.path.basename(path))
+        except OSError as e:
+            raise Fail(f"Cannot read the key file: {e.strerror}")
+    pw = ask_password("Wallet password: ", confirm=True, check_length=True)
+    if a.keyfile:
         print(f"Using {a.keyfile} as the vault key file. It must never change.")
     else:
         kpath = os.path.abspath(os.path.expanduser(a.new_keyfile or "fidelock-vault.fidekey"))
@@ -185,7 +186,7 @@ def cmd_create(ctx, a):
             fh.write(text)
         print(green(f"Key file written to {kpath}"))
     print(dim("Creating wallet…"))
-    f = create_wallet(net["name"], pw, vpw, material)
+    f = create_wallet(net["name"], pw, pw, material)
     atomic_write(ctx.path, serialize_wallet_file(f))
     print(green(f"Wallet saved to {ctx.path}"))
     print("\n" + bold("Back it up now:"))
@@ -245,7 +246,7 @@ def cmd_receive(ctx, a):
     print(("Cold vault" if a.vault else "Live wallet") + " address:")
     print(bold(acct.receive_address()))
     if a.vault:
-        print(dim("Anyone can send here. Moving coins out needs the vault password and key file."))
+        print(dim("Anyone can send here. Moving coins out needs your wallet password and key file."))
 
 
 def _review_and_send(ctx, eng, plan, keyfile_path=None):
@@ -267,7 +268,7 @@ def _review_and_send(ctx, eng, plan, keyfile_path=None):
         return
     if plan["from"] == "vault":
         material = read_keyfile(keyfile_path)
-        signed = eng.sign_vault(plan, ctx.file, ctx.live, getpass.getpass("Vault password: "), material)
+        signed = eng.sign_vault(plan, ctx.file, ctx.live, getpass.getpass("Wallet password (or the separate vault password of a pre-1.0.3 wallet): "), material)
     else:
         signed = eng.sign_live(plan)
     eng.broadcast(signed)
@@ -282,7 +283,7 @@ def cmd_send(ctx, a):
         return lightning_pay(ctx, dest, a.amount)
     amount = parse_amount(a.amount) if a.amount else None
     if a.amount is None:
-        raise Fail("Give an amount, for example 50000, 0.0005btc or max.")
+        raise Fail("Give an amount in BTC, for example 0.0005, or max.")
     eng = ctx.engine()
     if not is_valid_address(dest, eng.net):
         raise Fail(f"This is not a valid {get_network(ctx.file['network'])['label']} address.")
@@ -332,8 +333,8 @@ def cmd_verify(ctx, a):
     print(green("✓ Wallet password opens the live wallet"))
     if a.keyfile:
         from .walletfile import unlock_vault
-        unlock_vault(f, live, getpass.getpass("Vault password: "), read_keyfile(a.keyfile))
-        print(green("✓ Vault password and key file open the cold vault"))
+        unlock_vault(f, live, getpass.getpass("Password for the vault (your wallet password, or a pre-1.0.3 vault password): "), read_keyfile(a.keyfile))
+        print(green("✓ Password and key file open the cold vault"))
     if os.path.exists(ctx.path) and read_text(ctx.path) == text:
         print(green("✓ Identical to the wallet in use"))
 
@@ -370,7 +371,7 @@ def lightning_pay(ctx, dest, amount_text):
     if looks_like_lightning_address(dest):
         amount = parse_amount(amount_text or "")
         if amount is None:
-            raise Fail("Give an amount in sats for a Lightning address.")
+            raise Fail("Give an amount in BTC for a Lightning address, for example 0.00002.")
         invoice = invoice_from_lightning_address(dest, amount)
     else:
         invoice = dest
@@ -382,7 +383,7 @@ def lightning_pay(ctx, dest, amount_text):
     pay_amount = None
     if inv["amount_sats"] is None:
         if not amount_text:
-            raise Fail("This invoice has no amount. Add one, for example: fidelock send <invoice> 1000")
+            raise Fail("This invoice has no amount. Add one in BTC, for example: fidelock send <invoice> 0.00001")
         pay_amount = parse_amount(amount_text)
         shown = pay_amount
     else:
@@ -416,7 +417,7 @@ def cmd_lightning(ctx, a):
         print(sats(ctx.nwc().get_balance()))
     elif a.action == "invoice":
         if not a.value:
-            raise Fail("Give an amount: fidelock lightning invoice 10000 'coffee'")
+            raise Fail("Give an amount in BTC: fidelock lightning invoice 0.0001 'coffee'")
         amount = parse_amount(a.value)
         r = ctx.nwc().make_invoice(amount, a.extra or "")
         print(bold(r["invoice"]))
@@ -445,7 +446,6 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", metavar="command")
 
     s = sub.add_parser("create", help="create a new wallet")
-    s.add_argument("--network", default="mainnet", choices=["mainnet", "testnet", "signet"])
     g = s.add_mutually_exclusive_group()
     g.add_argument("--new-keyfile", metavar="PATH", help="where to write a new vault key file (default ./fidelock-vault.fidekey)")
     g.add_argument("--keyfile", metavar="PATH", help="use an existing file (for example an SSH private key) as the key file")
@@ -458,7 +458,7 @@ def build_parser():
     s.add_argument("--vault", action="store_true", help="receive straight into the cold vault"); s.set_defaults(fn=cmd_receive)
     s = sub.add_parser("send", help="send bitcoin or pay a Lightning invoice")
     s.add_argument("destination", help="Bitcoin address, Lightning invoice or Lightning address")
-    s.add_argument("amount", nargs="?", help="50000 (sats), 0.0005btc, or max")
+    s.add_argument("amount", nargs="?", help="amount in BTC, for example 0.0005, or max")
     s.add_argument("--from", dest="source", default="live", choices=["live", "vault"])
     s.add_argument("--fee", help="fast, normal, slow, or a number in sat/vB")
     s.add_argument("--keyfile", help="vault key file (when sending from the vault)")
@@ -466,7 +466,7 @@ def build_parser():
     s.set_defaults(fn=cmd_send)
     s = sub.add_parser("move", help="move between the live wallet and the cold vault")
     s.add_argument("direction", choices=["to-vault", "to-live"])
-    s.add_argument("amount", help="50000 (sats), 0.0005btc, or max")
+    s.add_argument("amount", help="amount in BTC, for example 0.0005, or max")
     s.add_argument("--fee", help="fast, normal, slow, or a number in sat/vB")
     s.add_argument("--keyfile", help="vault key file (for to-live)")
     s.set_defaults(fn=cmd_move)
