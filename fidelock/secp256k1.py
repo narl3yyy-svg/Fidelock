@@ -1,6 +1,6 @@
-"""secp256k1: public keys, ECDSA (RFC 6979, low-S), BIP340 Schnorr, ECDH."""
+"""secp256k1: public keys and ECDSA signatures (RFC 6979, low-S)."""
 
-from .crypto import hmac_sha256, tagged_hash
+from .crypto import hmac_sha256
 
 P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
@@ -181,49 +181,3 @@ def _der_int(n):
 def signature_to_der(sig) -> bytes:
     body = _der_int(sig[0]) + _der_int(sig[1])
     return b"\x30" + bytes([len(body)]) + body
-
-
-def schnorr_public_key(priv: bytes) -> bytes:
-    return _affine(_mul(G, _priv_int(priv)))[0].to_bytes(32, "big")
-
-
-def schnorr_sign(msg: bytes, priv: bytes, aux: bytes) -> bytes:
-    d0 = _priv_int(priv)
-    Pt = _affine(_mul(G, d0))
-    d = d0 if Pt[1] % 2 == 0 else N - d0
-    px = Pt[0].to_bytes(32, "big")
-    t = bytes(a ^ b for a, b in zip(d.to_bytes(32, "big"), tagged_hash("BIP0340/aux", aux)))
-    k0 = int.from_bytes(tagged_hash("BIP0340/nonce", t, px, msg), "big") % N
-    if k0 == 0:
-        raise ValueError("nonce is zero")
-    R = _affine(_mul(G, k0))
-    k = k0 if R[1] % 2 == 0 else N - k0
-    rx = R[0].to_bytes(32, "big")
-    e = int.from_bytes(tagged_hash("BIP0340/challenge", rx, px, msg), "big") % N
-    sig = rx + ((k + e * d) % N).to_bytes(32, "big")
-    if not schnorr_verify(sig, msg, px):
-        raise ValueError("signature self-check failed")
-    return sig
-
-
-def schnorr_verify(sig: bytes, msg: bytes, pubx: bytes) -> bool:
-    if len(sig) != 64 or len(pubx) != 32:
-        return False
-    try:
-        Pt = _lift_x(int.from_bytes(pubx, "big"))
-    except ValueError:
-        return False
-    r, s = int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")
-    if r >= P or s >= N:
-        return False
-    e = int.from_bytes(tagged_hash("BIP0340/challenge", sig[:32], pubx, msg), "big") % N
-    R = _affine(_add(_mul(G, s), _mul((Pt[0], Pt[1], 1), N - e)))
-    return R is not None and R[1] % 2 == 0 and R[0] == r
-
-
-def ecdh_x(priv: bytes, pub: bytes) -> bytes:
-    pt = _lift_x(int.from_bytes(pub, "big")) if len(pub) == 32 else decode_point(pub)
-    r = _affine(_mul((pt[0], pt[1], 1), _priv_int(priv)))
-    if r is None:
-        raise ValueError("invalid shared point")
-    return r[0].to_bytes(32, "big")

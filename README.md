@@ -4,13 +4,13 @@
 
 # Fidelock
 
-**A self-custody Bitcoin wallet with a cold vault and Lightning.**
+**A self-custody Bitcoin wallet with a live wallet and a cold vault.**
 
-Spend instantly. Store safely. Depend on nothing but your own files.
+Spend easily. Store safely. Depend on nothing but your own files.
 
 Linux · macOS (Apple silicon) · Windows · Android
 
-[Install](#install) · [Changelog](CHANGELOG.md) · [How it works](#how-it-works) · [Backups](#backups) · [Lightning](#lightning) · [Command line](#command-line) · [Security](SECURITY.md) · [File format](docs/FORMAT.md)
+[Install](#install) · [Changelog](CHANGELOG.md) · [How it works](#how-it-works) · [Backups](#backups) · [Command line](#command-line) · [Security](SECURITY.md) · [File format](docs/FORMAT.md)
 
 </div>
 
@@ -33,12 +33,11 @@ for as long as browsers and Python do.
 |---|---|
 | 🟠 **Live wallet** | Native SegWit (`bc1q…`) addresses, a fresh address for every payment, fee presets with a custom option, send-max, and Replace-By-Fee enabled. |
 | 🔵 **Cold vault** | A separate key that is double-locked: your password **and** a key file (a Fidelock key file, or a secret file that never changes such as an SSH *private* key; public keys are refused). Anyone can deposit; nothing leaves without both. |
-| ⚡ **Lightning** | Instant payments through your own Lightning node using Nostr Wallet Connect, limited by a budget you set: pay invoices and Lightning addresses, create invoices, see your balance. [Setup guide](docs/LIGHTNING.md). |
 | 🗂 **One file, forever** | The wallet file never changes after it is created, so a copy you make today still works in ten years. |
 | 🖥 **Everywhere** | A native desktop app and command line for Linux, a Mac app, and the same app in any modern browser for Windows and Android (installable to the home screen and works offline). |
 | 🪶 **Lightweight** | About 170 KB for the whole app. No background service, no blockchain download. It starts in a second. |
 | ₿ **BTC everywhere** | Every amount is shown and entered in BTC, to 8 decimal places. |
-| 🔒 **Private by design** | Nothing is sent anywhere except blockchain lookups to the server you choose (you can run your own) and Lightning messages to the relay in your connection link. |
+| 🔒 **Private by design** | Nothing is sent anywhere except blockchain lookups to the server you choose (you can run your own). |
 
 ## Install
 
@@ -117,14 +116,9 @@ Save your wallet file and key file to other places as soon as you create the wal
                            │                                      │
    ┌───────────────────────▼─────────────┐    ┌──────────────────▼────────────────┐
    │ LIVE WALLET                         │    │ COLD VAULT                        │
-   │ receive · send · pay instantly      │───▶│ receive any time                  │
+   │ receive · send · spend any time     │───▶│ receive any time                  │
    │                                     │◀───│ moving out needs BOTH secrets     │
    └─────────────────────────────────────┘    └───────────────────────────────────┘
-                     │  Nostr Wallet Connect
-                     ▼
-   ┌─────────────────────────────────────┐
-   │ LIGHTNING (your node or wallet)     │
-   └─────────────────────────────────────┘
 ```
 
 * The live wallet and the vault are **two independent keys** stored in one wallet file. Each
@@ -164,26 +158,6 @@ The command line can also make the copies for you and check each one byte for by
 fidelock backup /media/usb1 /media/usb2
 ```
 
-## Lightning
-
-Fidelock does not run a Lightning node itself. A node has to stay online around the clock,
-which no lightweight wallet can do. Instead it connects to **your own** Lightning node
-through **Nostr Wallet Connect** (NWC), with a spending budget you set on the node.
-
-The short version (full walkthrough in **[docs/LIGHTNING.md](docs/LIGHTNING.md)**):
-
-1. Run your own node with [Alby Hub](https://github.com/getAlby/hub) (free, open source,
-   self-custodial) and back up its own recovery phrase.
-2. In Alby Hub, add an **App Connection** named *Fidelock* with a **budget** and only the
-   permissions Fidelock needs.
-3. Copy its `nostr+walletconnect://` link and paste it into Fidelock: Settings → Lightning
-   → **Connect**.
-
-The link is stored encrypted with your wallet password and never goes into your wallet
-file. Messages to your node are end-to-end encrypted (NIP-44, with NIP-04 for older
-wallets) and signed (BIP340). Keep only spending money on Lightning; savings belong in the
-cold vault.
-
 ## Command line
 
 ```bash
@@ -196,9 +170,6 @@ fidelock send bc1q… 0.0005             # amounts are in BTC, or max
 fidelock send bc1q… max --fee fast     # fee: fast, normal, slow, or sat/vB
 fidelock move to-vault 0.01            # live → vault
 fidelock move to-live 0.002 --keyfile /media/usb/fidelock-vault.fidekey
-fidelock send lnbc…                    # pay a Lightning invoice
-fidelock send alice@example.com 0.00002   # pay a Lightning address
-fidelock lightning invoice 0.0001 "coffee"
 fidelock history
 fidelock server https://my-node.local:3002/api   # use your own Esplora / mempool server
 fidelock gui                           # open the desktop app (--browser for a browser window)
@@ -220,8 +191,8 @@ set it under Settings → *Blockchain server* or with `fidelock server <url>`.
 tests/run_all.sh
 ```
 
-Runs the JavaScript and Python test suites (official BIP32, BIP84, BIP143, BIP340,
-RFC 6979, XChaCha20-Poly1305, NIP-44 and BOLT 11 vectors, plus cross-checks against
+Runs the JavaScript and Python test suites (official BIP32, BIP84, BIP143, RFC 6979
+and XChaCha20-Poly1305 vectors, plus cross-checks against
 OpenSSL), the whole wallet against a simulated blockchain, and both directions of
 wallet-file compatibility between the web app and the command line. Needs `node` and
 `python3`. Only the tests use Node; the app itself never does.
@@ -230,12 +201,11 @@ wallet-file compatibility between the web app and the command line. Needs `node`
 
 ```
 web/              the app (HTML, CSS, JavaScript modules), shared by the web and desktop apps
-  js/core/        wallet core: crypto, keys, transactions, wallet file, Lightning, QR
+  js/core/        wallet core: crypto, keys, transactions, wallet file, QR
 fidelock/         Python: command line, desktop app, native window, wallet core
 tests/            test suites and official test vectors
 docs/FORMAT.md    complete wallet-file specification
 docs/HOSTING.md   hosting the web app (for example on narl3y.bid)
-docs/LIGHTNING.md setting up Lightning safely
 install.sh        desktop app for Linux        run.sh      web app for Linux
 installmac.sh     desktop app for macOS        runmac.sh   web app for macOS
 uninstall.sh      removes the desktop app (keeps your wallet)

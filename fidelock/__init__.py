@@ -1,3 +1,3 @@
-"""Fidelock: a self-custody Bitcoin wallet with a cold vault and Lightning."""
+"""Fidelock: a self-custody Bitcoin wallet with a live wallet and a cold vault."""
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"

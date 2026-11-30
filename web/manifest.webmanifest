@@ -1,7 +1,7 @@
 {
   "name": "Fidelock",
   "short_name": "Fidelock",
-  "description": "Self-custody Bitcoin wallet with a cold vault and Lightning.",
+  "description": "Self-custody Bitcoin wallet with a live wallet and a cold vault.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

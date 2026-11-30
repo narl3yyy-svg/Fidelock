@@ -186,21 +186,9 @@ def unlock_vault(f, live: Live, vault_password, keyfile) -> bytes:
     try:
         payload = _open(vk, f, "vault", f["vault"])
     except WrongSecretError:
-        raise WrongSecretError("Wrong vault password.")
+        raise WrongSecretError("Wrong password for the vault.")
     seed = bytes.fromhex(payload["seed"])
     acct = derive_path(from_seed(seed), account_path(live.net))
     if not (equal(acct.public_key, live.vault_pub["public_key"]) and equal(acct.chain_code, live.vault_pub["chain_code"])):
         raise ValueError("The vault does not match this wallet. The file may be damaged.")
     return seed
-
-
-def prefs_key(live_key):
-    return hmac_sha256(live_key, b"fidelock-prefs-v1")
-
-
-def seal_prefs(live_key, f, obj):
-    return _seal(prefs_key(live_key), f, "prefs", obj)
-
-
-def open_prefs(live_key, f, box):
-    return _open(prefs_key(live_key), f, "prefs", box)

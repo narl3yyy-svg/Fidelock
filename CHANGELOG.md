@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.4
+
+* **Lightning removed.** Fidelock is now on-chain Bitcoin only: a live wallet and a cold
+  vault. This keeps the app smaller and simpler, and means it needs no Lightning node or
+  connection to any outside service except the blockchain server you choose.
+* Removed the code that only Lightning used (Nostr messaging and its encryption), so
+  less code ships and less needs to be trusted.
+* The `fidelock lightning` commands are gone; `fidelock send` takes a Bitcoin address.
+
 ## 1.0.3
 
 * **One password.** New wallets use one strong password for everything: it opens the live

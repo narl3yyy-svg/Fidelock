@@ -1,8 +1,8 @@
-// SHA-256, SHA-512, RIPEMD-160, HMAC, HKDF and PBKDF2. No dependencies.
+// SHA-256, SHA-512, RIPEMD-160, HMAC and PBKDF2. No dependencies.
 // Round constants are computed from their definitions (fractional parts of
 // square and cube roots of primes) instead of being typed in, so a typo is impossible.
 
-import { concat, utf8 } from './bytes.js';
+import { concat } from './bytes.js';
 
 function primes(n) {
   const out = [];
@@ -184,27 +184,6 @@ function hmac(hash, blockLen, key, msg) {
 }
 export const hmacSha256 = (key, msg) => hmac(sha256, 64, key, msg);
 export const hmacSha512 = (key, msg) => hmac(sha512, 128, key, msg);
-
-// HKDF with SHA-256 (RFC 5869)
-export const hkdfExtract = (salt, ikm) => hmacSha256(salt, ikm);
-export function hkdfExpand(prk, info, length) {
-  const out = new Uint8Array(length);
-  let t = new Uint8Array(0);
-  let off = 0;
-  for (let i = 1; off < length; i++) {
-    t = hmacSha256(prk, concat(t, info, Uint8Array.of(i)));
-    out.set(t.subarray(0, Math.min(t.length, length - off)), off);
-    off += t.length;
-  }
-  return out;
-}
-
-const tagCache = new Map();
-export function taggedHash(tag, ...msgs) {
-  let th = tagCache.get(tag);
-  if (!th) { th = sha256(utf8(tag)); tagCache.set(tag, th); }
-  return sha256(concat(th, th, ...msgs));
-}
 
 // PBKDF2-HMAC-SHA512 through WebCrypto (native speed in browsers and Node).
 export async function pbkdf2Sha512(password, salt, iterations, length) {

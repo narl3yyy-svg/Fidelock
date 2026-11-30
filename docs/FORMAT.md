@@ -105,11 +105,10 @@ account = master / 84' / c' / 0'
 address i on chain k = P2WPKH( account / k / i )
 ```
 
-### Encrypted preferences
+### Settings
 
-Fidelock stores settings next to the wallet file, never inside it. The only secret setting
-(the Lightning connection link) is sealed the same way with section name `prefs` and key
-`HMAC-SHA256(live_key, "fidelock-prefs-v1")`.
+Fidelock keeps its settings (theme, blockchain servers, lock timeout) in a separate file
+next to the wallet file, never inside it. Settings hold no secrets.
 
 ## Key file
 

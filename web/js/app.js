@@ -8,13 +8,11 @@ import { Esplora } from './core/esplora.js';
 import { Engine } from './core/engine.js';
 import {
   createWallet, parseWalletFile, serializeWalletFile, unlockLive, makeKeyfile, keyfileMaterial, newKeyfileMaterial,
-  sealPrefs, openPrefs, WrongSecretError, MIN_PASSWORD,
+  WrongSecretError, MIN_PASSWORD,
 } from './core/walletfile.js';
-import { NwcClient, parseNwcUri } from './core/nwc.js';
-import { decodeInvoice, looksLikeInvoice, looksLikeLightningAddress, invoiceFromLightningAddress, stripScheme } from './core/lightning.js';
 import { qrSvg } from './core/qr.js';
 
-export const VERSION = '1.0.3';
+export const VERSION = '1.0.4';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -24,7 +22,6 @@ const S = {
   prefs: null,       // { settings, secret }
   live: null,        // unlocked live section { net, liveSeed, vaultPub, liveKey }
   engine: null,
-  nwc: null, nwcUri: null, ln: { balance: null, txs: [], error: null },
   syncing: false, syncError: null, fees: null,
 };
 
@@ -67,14 +64,6 @@ async function loadPrefs() {
 }
 async function savePrefs() { await store.put('prefs', JSON.stringify(S.prefs)); }
 async function saveSetting(k, v) { S.prefs.settings = { ...S.prefs.settings, [k]: v }; await savePrefs(); }
-function readSecret() {
-  if (!S.prefs.secret || !S.live) return {};
-  try { return openPrefs(S.live.liveKey, S.file, S.prefs.secret); } catch { return {}; }
-}
-async function writeSecret(obj) {
-  S.prefs.secret = sealPrefs(S.live.liveKey, S.file, obj);
-  await savePrefs();
-}
 function applyTheme() {
   const t = settings().theme;
   if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
@@ -94,8 +83,7 @@ function lock() {
   closeSheet();
   if (S.engine) S.engine.lock();
   if (S.live) { wipe(S.live.liveSeed); wipe(S.live.liveKey); }
-  if (S.nwc) S.nwc.close();
-  Object.assign(S, { live: null, engine: null, nwc: null, nwcUri: null, ln: { balance: null, txs: [], error: null }, fees: null, syncError: null });
+  Object.assign(S, { live: null, engine: null, fees: null, syncError: null });
   clearTimeout(lockTimer);
   route();
 }
@@ -119,11 +107,10 @@ function logo(size = 30) { return h('img', { src: 'icon.svg', alt: '', width: si
 // ---------- welcome ----------
 function renderWelcome() {
   screen(
-    h('div', { class: 'hero' }, logo(84), h('h1', null, 'Fidelock'), h('p', null, 'Your Bitcoin, in your hands. Spend instantly, store safely.')),
+    h('div', { class: 'hero' }, logo(84), h('h1', null, 'Fidelock'), h('p', null, 'Your Bitcoin, in your hands. Spend easily, store safely.')),
     h('div', { class: 'features' },
       feature('wallet', 'Live wallet', 'Everyday bitcoin, ready to send or receive at any moment.'),
       feature('shield', 'Cold vault', 'Long-term savings that only move with your vault password and your key file.'),
-      feature('zap', 'Lightning', 'Instant, low-fee payments through the Lightning node or wallet you connect.'),
       feature('lock', 'Yours alone', 'No accounts, no cloud, no tracking. Your wallet file never leaves your devices.'),
     ),
     h('div', { class: 'stack' },
@@ -361,8 +348,6 @@ function servers() {
 }
 function startSession() {
   S.engine = new Engine({ net: S.live.net, liveSeed: S.live.liveSeed, vaultPub: S.live.vaultPub, esplora: new Esplora(servers()) });
-  const secret = readSecret();
-  if (secret.nwc) { try { S.nwc = new NwcClient(secret.nwc); S.nwcUri = secret.nwc; } catch { S.nwc = null; } }
   armLock();
   renderHome();
   refresh();
@@ -376,15 +361,6 @@ async function refresh(full = true) {
     S.engine.sync(full).then(() => { S.syncError = null; }).catch((e) => { S.syncError = e.message; }),
     S.engine.esplora.feeRates().then((f) => { S.fees = f; }).catch(() => {}),
   ];
-  if (S.nwc) {
-    tasks.push((async () => {
-      try {
-        S.ln.balance = await S.nwc.getBalance();
-        S.ln.error = null;
-        try { S.ln.txs = await S.nwc.listTransactions(20); } catch { S.ln.txs = []; }
-      } catch (e) { S.ln.error = e.message; }
-    })());
-  }
   await Promise.all(tasks);
   S.syncing = false;
   if (S.engine) renderHome();
@@ -400,8 +376,7 @@ function renderHome() {
   const e = S.engine;
   const net = getNetwork(S.file.network);
   const synced = e.lastSync > 0;
-  const lnBal = S.nwc && S.ln.balance !== null ? S.ln.balance : 0;
-  const total = e.live.total + e.vault.total + lnBal;
+  const total = e.live.total + e.vault.total;
   const refreshBtn = h('button', { class: 'icon-btn' + (S.syncing ? ' spin' : ''), 'aria-label': 'Refresh', title: 'Refresh', onclick: () => refresh() }, icon('refresh'));
   const pending = e.live.pending + e.vault.pending;
 
@@ -409,11 +384,6 @@ function renderHome() {
     h('button', { class: `card acct ${cls}`, onclick }, h('div', { class: 'dot' }, icon(ic)),
       h('div', { class: 'meta' }, h('div', { class: 'name' }, name), h('div', { class: 'hint' }, hint)),
       h('div', { class: 'bal' }, bal, sub ? h('small', null, sub) : null));
-
-  const lnCard = S.nwc
-    ? acct('ln', 'zap', 'Lightning', S.ln.error ? 'Not reachable' : 'Instant payments',
-      S.ln.balance === null ? '…' : fmtSats(S.ln.balance), null, () => openReceive('lightning'))
-    : acct('ln', 'zap', 'Lightning', 'Connect your Lightning wallet', 'Connect', null, () => openSettings('lightning'));
 
   screen(
     h('div', { class: 'top' },
@@ -433,8 +403,7 @@ function renderHome() {
         h('button', { class: 'action', onclick: () => openMove() }, icon('move'), 'Move')),
       h('div', { class: 'accounts' },
         acct('live', 'wallet', 'Live wallet', 'Ready to spend', synced ? fmtSats(e.live.total) : '…', e.live.pending ? `${fmtSats(e.live.pending, undefined, true)} pending` : null, () => openReceive('live')),
-        acct('vault', 'shield', 'Cold vault', 'Needs vault password + key file', synced ? fmtSats(e.vault.total) : '…', e.vault.pending ? `${fmtSats(e.vault.pending, undefined, true)} pending` : null, () => openReceive('vault')),
-        lnCard)),
+        acct('vault', 'shield', 'Cold vault', 'Needs your password + key file', synced ? fmtSats(e.vault.total) : '…', e.vault.pending ? `${fmtSats(e.vault.pending, undefined, true)} pending` : null, () => openReceive('vault')))),
     h('div', { class: 'section-title' }, 'Activity'),
     activity(),
     footer());
@@ -443,32 +412,22 @@ function renderHome() {
 function activity() {
   const e = S.engine;
   const net = getNetwork(S.file.network);
-  const items = e.history.map((t) => ({ ...t, src: 'chain' }));
-  for (const t of S.ln.txs || []) {
-    items.push({ src: 'ln', kind: t.type === 'incoming' ? 'received' : 'sent', amount: Math.floor(Number(t.amount || 0) / 1000), fee: Math.floor(Number(t.fees_paid || 0) / 1000),
-      time: t.settled_at || t.created_at || 0, confirmed: !!t.settled_at || t.type === 'outgoing', desc: t.description || '' });
-  }
+  const items = e.history.slice();
   items.sort((a, b) => (b.time || 0) - (a.time || 0));
   if (!items.length) {
     return h('div', { class: 'card list' }, h('div', { class: 'empty' }, e.lastSync ? 'No activity yet. Tap Receive to get your first address.' : 'Loading…'));
   }
   const rows = items.slice(0, 50).map((t) => {
     let title, amt, ic;
-    if (t.src === 'ln') {
-      title = (t.kind === 'received' ? 'Received' : 'Sent') + ' · Lightning';
-      amt = t.kind === 'received' ? t.amount : -(t.amount + t.fee);
-      ic = 'zap';
-    } else if (t.kind === 'to-vault') { title = 'Moved to cold vault'; amt = t.vault; ic = 'shield'; } else if (t.kind === 'to-live') { title = 'Moved to live wallet'; amt = t.live; ic = 'wallet'; } else if (t.kind === 'received') {
+    if (t.kind === 'to-vault') { title = 'Moved to cold vault'; amt = t.vault; ic = 'shield'; } else if (t.kind === 'to-live') { title = 'Moved to live wallet'; amt = t.live; ic = 'wallet'; } else if (t.kind === 'received') {
       title = t.vault > 0 && t.live <= 0 ? 'Received · Cold vault' : 'Received · Live wallet';
       amt = t.live + t.vault; ic = 'receive';
     } else { title = t.vault < 0 ? 'Sent · Cold vault' : 'Sent'; amt = t.live + t.vault; ic = 'send'; }
     const status = t.confirmed ? when(t.time) : 'Pending';
     const body = [h('div', { class: 'ico' }, icon(t.confirmed ? ic : 'clock')),
-      h('div', { class: 'main' }, h('div', { class: 'title' }, title), h('div', { class: 'when' }, status, t.desc ? ' · ' + t.desc.slice(0, 60) : '')),
+      h('div', { class: 'main' }, h('div', { class: 'title' }, title), h('div', { class: 'when' }, status)),
       h('div', { class: 'amt' + (amt > 0 && !t.kind.startsWith('to-') ? ' pos' : '') }, t.kind && t.kind.startsWith('to-') ? fmtSats(Math.abs(amt)) : fmtSats(amt, undefined, true))];
-    return t.src === 'chain'
-      ? h('a', { class: 'row tx', href: `${net.explorer}/tx/${t.txid}`, target: '_blank', rel: 'noopener noreferrer' }, body)
-      : h('div', { class: 'row' }, body);
+    return h('a', { class: 'row tx', href: `${net.explorer}/tx/${t.txid}`, target: '_blank', rel: 'noopener noreferrer' }, body);
   });
   return h('div', { class: 'card list' }, rows);
 }
@@ -484,11 +443,9 @@ function openReceive(which = 'live') {
   const opts = [
     { value: 'live', label: 'Live', icon: 'wallet' },
     { value: 'vault', label: 'Cold vault', icon: 'shield' },
-    { value: 'lightning', label: 'Lightning', icon: 'zap' },
   ];
   const content = h('div', { class: 'stack' });
   const show = (w) => {
-    if (w === 'lightning') return content.replaceChildren(receiveLightning());
     const a = S.engine.account(w);
     if (!S.engine.lastSync) return content.replaceChildren(h('div', { class: 'empty' }, 'Checking which addresses are new… try again in a moment.'));
     const addr = a.receiveAddress();
@@ -502,34 +459,6 @@ function openReceive(which = 'live') {
   };
   sh.set(seg(opts, which, show), content);
   show(which);
-}
-
-function receiveLightning() {
-  if (!S.nwc) {
-    return h('div', { class: 'stack' }, note('', 'Connect a Lightning wallet to receive instant payments.'),
-      h('button', { class: 'btn ln', onclick: () => openSettings('lightning') }, icon('zap'), 'Connect Lightning'));
-  }
-  const unit = settings().unit;
-  const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: unit === 'btc' ? '0.0001' : '10000' });
-  const memo = h('input', { class: 'input', maxlength: 120, placeholder: 'What is it for? (optional)' });
-  const out = h('div', { class: 'stack' });
-  const go = h('button', { class: 'btn ln', onclick: async () => {
-    out.replaceChildren();
-    let sats;
-    try { sats = parseAmount(amt.value, unit); } catch (e) { return out.append(note('bad', e.message)); }
-    const done = busy(go, 'Creating invoice…');
-    try {
-      const r = await S.nwc.makeInvoice(sats, memo.value.trim());
-      const inv = r.invoice;
-      decodeInvoice(inv);
-      out.replaceChildren(qrBlock('lightning:' + inv), h('div', { class: 'addr small' }, inv),
-        h('button', { class: 'btn secondary', onclick: () => copyText(inv) }, icon('copy'), 'Copy invoice'),
-        h('p', { class: 'small muted center' }, `Invoice for ${fmtSats(sats)}. It shows in Activity once paid.`));
-    } catch (e) { out.append(note('bad', e.message)); }
-    done();
-  } }, 'Create invoice');
-  return h('div', { class: 'stack' }, h('label', { class: 'field' }, h('span', null, 'Amount (BTC)'), amt),
-    h('label', { class: 'field' }, h('span', null, 'Note'), memo), go, out);
 }
 
 // ---------- fee picker ----------
@@ -622,49 +551,32 @@ function parseBip21(text) {
   let amount = null;
   const a = params.get('amount');
   if (a && /^\d+(\.\d{1,8})?$/.test(a)) amount = parseAmount(a, 'btc');
-  return { address: m[1], amount, lightning: params.get('lightning') };
+  return { address: m[1], amount };
 }
 
 function openSend(prefill = '') {
   const sh = sheet('Send');
-  const unit = settings().unit;
   let from = 'live';
-  const dest = h('textarea', { class: 'input', rows: 3, placeholder: 'Bitcoin address, Lightning invoice or Lightning address', spellcheck: 'false', autocapitalize: 'off' });
+  const dest = h('textarea', { class: 'input', rows: 2, placeholder: 'Bitcoin address (bc1…, 1… or 3…)', spellcheck: 'false', autocapitalize: 'off' });
   dest.value = prefill;
-  const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: unit === 'btc' ? '0.001' : '50000' });
+  const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: '0.001' });
   let max = false;
   const maxBtn = h('button', { type: 'button', class: 'btn secondary small', onclick: () => { max = !max; amt.disabled = max; amt.value = max ? 'All available' : ''; maxBtn.classList.toggle('on', max); } }, 'Max');
   const amtField = h('label', { class: 'field' }, h('span', null, 'Amount (BTC)'), h('div', { class: 'input-row' }, amt, maxBtn));
   const fee = feePicker();
-  const info = h('div');
   const err = h('div');
   const fromSeg = seg([
     { value: 'live', label: 'Live', icon: 'wallet' },
     { value: 'vault', label: 'Cold vault', icon: 'shield' },
-    { value: 'lightning', label: 'Lightning', icon: 'zap', disabled: !S.nwc },
-  ], from, (v) => { from = v; layout(); });
+  ], from, (v) => { from = v; });
   const scanBtn = 'BarcodeDetector' in window ? h('button', { type: 'button', class: 'btn secondary small', onclick: () => scan() }, icon('scan'), 'Scan') : null;
 
+  // Accepts a plain address or a bitcoin: payment link (with an optional amount).
   const inspect = () => {
-    info.replaceChildren();
-    const v = dest.value.trim();
-    if (!v) return;
-    const bip = parseBip21(v);
+    const bip = parseBip21(dest.value.trim());
     if (bip) {
-      if (bip.lightning && S.nwc) { dest.value = bip.lightning; return inspect(); }
       dest.value = bip.address;
-      if (bip.amount) amt.value = unit === 'btc' ? (bip.amount / 1e8).toFixed(8) : String(bip.amount);
-    }
-    if (looksLikeInvoice(v)) {
-      try {
-        const inv = decodeInvoice(v);
-        if (S.nwc && from !== 'lightning') { from = 'lightning'; fromSeg.querySelectorAll('button')[2].click(); }
-        info.append(note(inv.expired ? 'bad' : '', inv.expired ? 'This invoice has expired.' :
-          `Lightning invoice${inv.amountSats !== null ? ' for ' + fmtSats(inv.amountSats) : ''}${inv.description ? ': ' + inv.description : ''}`));
-        if (inv.amountSats !== null) { amt.value = unit === 'btc' ? (inv.amountSats / 1e8).toFixed(8) : String(inv.amountSats); }
-      } catch (e) { info.append(note('bad', e.message)); }
-    } else if (looksLikeLightningAddress(v) && S.nwc && from !== 'lightning') {
-      from = 'lightning'; fromSeg.querySelectorAll('button')[2].click();
+      if (bip.amount && !max) amt.value = fmtSats(bip.amount).replace(/[ ,]|BTC/g, '');
     }
   };
   dest.addEventListener('change', inspect);
@@ -672,71 +584,23 @@ function openSend(prefill = '') {
 
   const next = h('button', { class: 'btn', onclick: async () => {
     err.replaceChildren();
-    const v = stripScheme(dest.value.trim());
+    inspect();
+    const v = dest.value.trim();
     const done = busy(next, 'Preparing…');
     try {
-      if (from === 'lightning') {
-        await reviewLightning(sh, v, amt.value, unit, () => openSend(dest.value));
-        return;
-      }
-      if (looksLikeInvoice(v)) throw new Error('This is a Lightning invoice. Choose Lightning as the source.');
-      if (!isValidAddress(v, S.live.net)) throw new Error('This is not a valid Bitcoin address for ' + getNetwork(S.file.network).label + '.');
-      const amount = max ? 0 : parseAmount(amt.value, unit);
+      if (!isValidAddress(v, S.live.net)) throw new Error('This is not a valid Bitcoin address.');
+      const amount = max ? 0 : parseAmount(amt.value);
       const plan = await S.engine.plan({ from, to: v, amount, sendMax: max, feeRate: fee.rate() });
       reviewOnchain(sh, plan, () => openSend(dest.value));
     } catch (e) { done(); err.append(note('bad', e.message)); }
   } }, 'Review');
 
-  const layout = () => {
-    const ln = from === 'lightning';
-    maxBtn.classList.toggle('hidden', ln);
-    fee.el.classList.toggle('hidden', ln);
-    if (ln && max) maxBtn.click();
-  };
   sh.set(h('div', { class: 'field' }, h('span', null, 'From'), fromSeg),
     h('label', { class: 'field' }, h('span', { style: 'display:flex;justify-content:space-between;align-items:center' }, 'To', scanBtn), dest),
-    info, amtField, fee.el,
-    h('p', { class: 'small muted' }, `Live ${fmtSats(S.engine.live.total)} · Vault ${fmtSats(S.engine.vault.total)}${S.nwc && S.ln.balance !== null ? ' · Lightning ' + fmtSats(S.ln.balance) : ''}`),
+    amtField, fee.el,
+    h('p', { class: 'small muted' }, `Live ${fmtSats(S.engine.live.total)} · Vault ${fmtSats(S.engine.vault.total)}`),
     err, next);
-  layout();
   if (prefill) inspect();
-}
-
-async function reviewLightning(sh, dest, amountText, unit, back) {
-  let invoice, sats;
-  if (looksLikeLightningAddress(dest)) {
-    sats = parseAmount(amountText, unit);
-    invoice = await invoiceFromLightningAddress(dest, sats);
-  } else if (looksLikeInvoice(dest)) {
-    invoice = dest;
-  } else throw new Error('Enter a Lightning invoice (starts with ln…) or a Lightning address (name@domain).');
-  const inv = decodeInvoice(invoice);
-  if ((inv.network === 'mainnet') !== (S.file.network === 'mainnet')) throw new Error('This invoice is for a different Bitcoin network.');
-  if (inv.expired) throw new Error('This invoice has expired. Ask for a new one.');
-  let payAmount = null;
-  if (inv.amountSats === null) { sats = parseAmount(amountText, unit); payAmount = sats; } else sats = inv.amountSats;
-  const err = h('div');
-  const pay = h('button', { class: 'btn ln', onclick: async () => {
-    err.replaceChildren();
-    const done = busy(pay, 'Paying…');
-    try {
-      const r = await S.nwc.payInvoice(invoice, payAmount);
-      sh.set(h('div', { class: 'stack center' },
-        h('div', { class: 'acct ln' }, h('div', { class: 'dot', style: 'margin:8px auto' }, icon('zap'))),
-        h('h2', null, 'Paid'),
-        h('p', { class: 'muted' }, `${fmtSats(sats)} sent over Lightning${r && r.fees_paid ? ` (fee ${fmtSats(Math.ceil(r.fees_paid / 1000))})` : ''}.`),
-        h('button', { class: 'btn', onclick: () => sh.close() }, 'Done')));
-      setTimeout(() => refresh(false), 1500);
-    } catch (e) { done(); err.append(note('bad', 'Payment failed: ' + e.message)); }
-  } }, icon('zap'), 'Pay now');
-  sh.set(backBtn(back),
-    h('div', { class: 'card' },
-      kv('To', looksLikeLightningAddress(dest) ? dest : inv.payee ? inv.payee.slice(0, 16) + '…' : 'Lightning invoice', true),
-      inv.description ? kv('Note', inv.description) : null,
-      kv('Amount', fmtSats(sats)),
-      kv('Expires', new Date(inv.expiresAt * 1000).toLocaleTimeString())),
-    S.ln.balance !== null && S.ln.balance < sats ? note('warn', 'Your Lightning balance looks too low for this payment.') : null,
-    err, pay);
 }
 
 // ---------- move ----------
@@ -792,54 +656,10 @@ async function scan() {
 }
 
 // ---------- settings ----------
-function openSettings(focus) {
+function openSettings() {
   const sh = sheet('Settings');
   const st = settings();
   const net = getNetwork(S.file.network);
-
-  // Lightning
-  const lnBox = h('div', { class: 'card stack' });
-  const renderLn = () => {
-    if (S.nwc) {
-      const c = parseNwcUri(S.nwcUri);
-      lnBox.replaceChildren(h('h2', null, 'Lightning'),
-        kv('Status', S.ln.error ? 'Not reachable' : 'Connected'),
-        kv('Relay', c.relays[0], true),
-        c.lud16 ? kv('Lightning address', c.lud16) : null,
-        h('button', { class: 'btn secondary', onclick: async () => {
-          S.nwc.close(); S.nwc = null; S.nwcUri = null; S.ln = { balance: null, txs: [], error: null };
-          const s = readSecret(); delete s.nwc; await writeSecret(s); renderLn(); renderHome(); toast('Lightning disconnected');
-        } }, 'Disconnect'));
-    } else {
-      const ta = h('textarea', { class: 'input', rows: 3, placeholder: 'nostr+walletconnect://…', spellcheck: 'false', autocapitalize: 'off' });
-      const err = h('div');
-      const go = h('button', { class: 'btn ln', onclick: async () => {
-        err.replaceChildren();
-        const done = busy(go, 'Connecting…');
-        try {
-          const client = new NwcClient(ta.value);
-          const bal = await client.getBalance();
-          S.nwc = client; S.nwcUri = ta.value.trim(); S.ln.balance = bal; S.ln.error = null;
-          const s = readSecret(); s.nwc = S.nwcUri; await writeSecret(s);
-          renderLn(); renderHome(); toast('Lightning connected');
-          refresh();
-        } catch (e) { done(); err.append(note('bad', e.message)); }
-      } }, icon('zap'), 'Connect');
-      const guide = h('details', null, h('summary', { class: 'small' }, 'How to set this up safely'),
-        h('ol', { class: 'small muted', style: 'padding-left:18px;margin:10px 0 0' },
-          h('li', null, 'Run your own Lightning node with Alby Hub (free, open source). Back up its own recovery phrase on paper.'),
-          h('li', null, 'In Alby Hub, open App Connections and add a connection named Fidelock.'),
-          h('li', null, 'Give it a spending budget, for example a monthly limit. Allow only: send payments, create invoices, read balance, read history.'),
-          h('li', null, 'Copy the link that starts with nostr+walletconnect:// and paste it here.'),
-          h('li', null, 'Treat that link like a password. If it ever leaks, delete the connection in Alby Hub and make a new one.')),
-        h('p', { class: 'small', style: 'margin-top:8px' },
-          h('a', { href: 'https://github.com/narl3yyy-svg/Fidelock/blob/main/docs/LIGHTNING.md', target: '_blank', rel: 'noopener noreferrer' }, 'Read the full guide')));
-      lnBox.replaceChildren(h('h2', null, 'Lightning'),
-        h('p', { class: 'muted small' }, 'Connect your own Lightning node for instant payments. Keep only spending money on Lightning; savings belong in the cold vault. The link is stored encrypted with your wallet password.'),
-        guide, ta, err, go);
-    }
-  };
-  renderLn();
 
   // Backup
   const verifyIn = h('input', { type: 'file', accept: '.fidelock', class: 'hidden', onchange: async () => {
@@ -890,7 +710,7 @@ function openSettings(focus) {
     h('p', { class: 'muted small' }, 'Deletes the wallet from this device only. Do this only if you have working backup copies of the wallet file and key file.'),
     h('button', { class: 'btn danger', onclick: () => confirmRemove() }, 'Remove wallet…'));
 
-  sh.set(focus === 'lightning' ? [lnBox, backup] : [backup, lnBox], display, security, server, about, remove);
+  sh.set(backup, display, security, server, about, remove);
 }
 
 function confirmRemove() {

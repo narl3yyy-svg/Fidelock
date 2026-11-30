@@ -77,12 +77,12 @@ cat > "$APPS/fidelock.desktop" <<EOF
 Type=Application
 Name=Fidelock
 GenericName=Bitcoin Wallet
-Comment=Self-custody Bitcoin wallet with a cold vault and Lightning
+Comment=Self-custody Bitcoin wallet with a live wallet and a cold vault
 Exec="$BIN/fidelock" gui
 Icon=$LIB/web/icon-512.png
 Terminal=false
 Categories=Office;Finance;
-Keywords=bitcoin;wallet;lightning;crypto;
+Keywords=bitcoin;wallet;btc;crypto;
 StartupNotify=true
 EOF
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" >/dev/null 2>&1 || true

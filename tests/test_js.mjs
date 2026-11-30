@@ -21,8 +21,6 @@ const C = await core('chacha.js');
 const T = await core('tx.js');
 const W = await core('walletfile.js');
 const G = await core('engine.js');
-const NW = await core('nwc.js');
-const L = await core('lightning.js');
 const Q = await core('qr.js');
 const { bytesToHex: hx, hexToBytes: bx, randomBytes, utf8 } = B;
 
@@ -50,11 +48,6 @@ await test('hashes match OpenSSL', () => {
     eq(hx(H.hmacSha512(k, m)), crypto.createHmac('sha512', k).update(m).digest('hex'), 'hmac512');
   }
 });
-await test('HKDF matches OpenSSL', () => {
-  const ikm = randomBytes(32), salt = randomBytes(16), info = randomBytes(12);
-  const ref = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, info, 76)).toString('hex');
-  eq(hx(H.hkdfExpand(H.hkdfExtract(salt, ikm), info, 76)), ref);
-});
 await test('PBKDF2-SHA512 matches OpenSSL', async () => {
   const pw = utf8('pässwörd'), salt = randomBytes(16);
   eq(hx(await H.pbkdf2Sha512(pw, salt, 1000, 32)), crypto.pbkdf2Sync(pw, salt, 1000, 32, 'sha512').toString('hex'));
@@ -62,19 +55,11 @@ await test('PBKDF2-SHA512 matches OpenSSL', async () => {
 await test('base64 round trip matches Node', () => {
   for (let n = 0; n < 70; n++) { const b = randomBytes(n); eq(B.toBase64(b), Buffer.from(b).toString('base64')); eq(hx(B.fromBase64(B.toBase64(b))), hx(b)); }
 });
-await test('BIP340 vectors', () => {
-  for (const [sk, pk, aux, msg, sig] of V.bip340) {
-    eq(hx(S.schnorrPublicKey(bx(sk))).toUpperCase(), pk);
-    eq(hx(S.schnorrSign(bx(msg), bx(sk), bx(aux))).toUpperCase(), sig);
-    ok(S.schnorrVerify(bx(sig), bx(msg), bx(pk)));
-    const t = bx(sig); t[7] ^= 1; ok(!S.schnorrVerify(t, bx(msg), bx(pk)));
-  }
-});
 await test('RFC 6979 vector', () => {
   const s = S.ecdsaSign(H.sha256(utf8(V.rfc6979.message)), bx(V.rfc6979.priv));
   eq(s.r.toString(16), V.rfc6979.r); eq(s.s.toString(16), V.rfc6979.s);
 });
-await test('ECDSA and ECDH agree with OpenSSL', () => {
+await test('ECDSA agrees with OpenSSL', () => {
   for (let i = 0; i < 25; i++) {
     const priv = randomBytes(32), pub = S.getPublicKey(priv);
     const ec = crypto.createECDH('secp256k1'); ec.setPrivateKey(Buffer.from(priv));
@@ -84,8 +69,6 @@ await test('ECDSA and ECDH agree with OpenSSL', () => {
     const [x, y] = S.decodePoint(pub);
     const jwk = { kty: 'EC', crv: 'secp256k1', x: Buffer.from(B.bigIntToBytes(x, 32)).toString('base64url'), y: Buffer.from(B.bigIntToBytes(y, 32)).toString('base64url') };
     ok(crypto.verify('sha256', msg, crypto.createPublicKey({ key: jwk, format: 'jwk' }), Buffer.from(der)), 'openssl verifies ours');
-    const other = randomBytes(32), ec2 = crypto.createECDH('secp256k1'); ec2.setPrivateKey(Buffer.from(other));
-    eq(hx(S.ecdhX(priv, S.getPublicKey(other))), ec.computeSecret(ec2.getPublicKey()).toString('hex'), 'ecdh');
   }
 });
 await test('BIP32 and BIP84 vectors', () => {
@@ -153,28 +136,6 @@ await test('coin selection and signing', () => {
     for (const o of built.tx.outputs) ok(o.value >= 294, 'no dust outputs');
   }
 });
-await test('NIP-44 vectors and padding', () => {
-  for (const [a, b, ck] of V.nip44.conversation_keys) eq(hx(NW.nip44ConversationKey(bx(a), bx(b))), ck);
-  for (const [s1, s2, ck, nonce, pt, payload] of V.nip44.encrypt) {
-    eq(hx(NW.nip44ConversationKey(bx(s1), S.schnorrPublicKey(bx(s2)))), ck);
-    eq(NW.nip44Encrypt(pt, bx(ck), bx(nonce)), payload);
-    eq(NW.nip44Decrypt(payload, bx(ck)), pt);
-  }
-  for (const [a, b] of V.nip44.padded_len) eq(NW.calcPaddedLen(a), b, 'pad ' + a);
-});
-await test('NIP-04 and Nostr events', async () => {
-  const a = randomBytes(32), b = randomBytes(32);
-  eq(await NW.nip04Decrypt(await NW.nip04Encrypt('héllo', a, S.schnorrPublicKey(b)), b, S.schnorrPublicKey(a)), 'héllo');
-  const ev = NW.signEvent({ kind: 23194, created_at: 1700000000, tags: [['p', 'ab'.repeat(32)]], content: 'x' }, a);
-  ok(NW.verifyEvent(ev)); ev.content = 'y'; ok(!NW.verifyEvent(ev));
-});
-await test('BOLT11 decoding', () => {
-  const inv = L.decodeInvoice(V.bolt11.invoice);
-  eq(inv.amountSats, V.bolt11.amount_sats); eq(inv.description, V.bolt11.description);
-  eq(inv.expiry, V.bolt11.expiry); eq(inv.paymentHash, V.bolt11.payment_hash); eq(inv.network, 'mainnet');
-  ok(L.looksLikeInvoice('lightning:' + V.bolt11.invoice.toUpperCase()));
-  ok(L.looksLikeLightningAddress('satoshi@example.com'));
-});
 await test('QR code structure', () => {
   const caps = { 1: 14, 2: 26, 5: 84, 10: 213, 15: 412, 20: 666, 25: 997, 40: 2331 };
   for (const [v, c] of Object.entries(caps)) eq(Q.byteCapacity(+v), c, 'capacity v' + v);
@@ -209,9 +170,9 @@ await test('create and unlock a wallet', async () => {
   await throws(() => W.unlockLive(parsed, 'wrong password!!'), /Wrong password/);
   const seed = await W.unlockVault(parsed, live, 'vault password 2', keyfile.material);
   eq(seed.length, 32);
-  await throws(() => W.unlockVault(parsed, live, 'wrong vault pw!', keyfile.material), /Wrong vault password/);
+  await throws(() => W.unlockVault(parsed, live, 'wrong vault pw!', keyfile.material), /Wrong password for the vault/);
   await throws(() => W.unlockVault(parsed, live, 'vault password 2', W.makeKeyfile().material), /not the key file/);
-  await throws(() => W.unlockVault(parsed, live, 'live password 1', keyfile.material), /Wrong vault password/);
+  await throws(() => W.unlockVault(parsed, live, 'live password 1', keyfile.material), /Wrong password for the vault/);
 });
 await test('key file survives line-ending changes; other files work as key files', () => {
   const crlf = keyfile.text.replace(/\n/g, '\r\n');
@@ -240,12 +201,6 @@ await test('tampered wallet files are rejected', async () => {
   await throws(() => W.unlockLive(t2, 'live password 1'), /Wrong password/);
   await throws(() => W.parseWalletFile('{"format":"other"}'), /not a Fidelock/);
 });
-await test('encrypted preferences', async () => {
-  const live = await W.unlockLive(wallet, 'live password 1');
-  const box = W.sealPrefs(live.liveKey, wallet, { nwc: 'secret' });
-  eq(W.openPrefs(live.liveKey, wallet, box).nwc, 'secret');
-});
-
 // ---------- engine against a simulated chain ----------
 class FakeChain {
   constructor() { this.addrs = new Map(); this.txmap = new Map(); this.broadcasts = []; }
@@ -299,7 +254,7 @@ await test('engine: sync, move to vault, vault to live, send out', async () => {
   // Vault -> live needs the vault password and key file
   const p2 = await eng.plan({ from: 'vault', to: 'live', amount: 300000, feeRate: 3 });
   let threw = false; try { eng.signLive(p2); } catch { threw = true; } ok(threw, 'live key cannot sign vault spend');
-  await throws(() => eng.signVault(p2, wallet, live, 'nope nope nope', keyfile.material), /Wrong vault password/);
+  await throws(() => eng.signVault(p2, wallet, live, 'nope nope nope', keyfile.material), /Wrong password for the vault/);
   await throws(() => eng.signVault(p2, wallet, live, 'vault password 2', W.makeKeyfile().material), /not the key file/);
   const s2 = await eng.signVault(p2, wallet, live, 'vault password 2', keyfile.material);
   ok(s2.hex.length > 100);
@@ -327,7 +282,6 @@ if (process.argv.includes('--export')) {
   const eng = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: new FakeChain() });
   fs.writeFileSync(path.join(out, 'js-expected.json'), JSON.stringify({
     live0: eng.live.key(0, 0).address, live_change0: eng.live.key(1, 0).address, vault0: eng.vault.key(0, 0).address,
-    prefs: W.sealPrefs(live.liveKey, wallet, { nwc: 'nostr+walletconnect://test' }),
   }));
 }
 
@@ -342,10 +296,6 @@ if (process.argv.includes('--import')) {
     const exp = JSON.parse(fs.readFileSync(path.join(dir, 'py-expected.json'), 'utf8'));
     const eng = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: null });
     eq(eng.live.key(0, 0).address, exp.live0); eq(eng.vault.key(0, 0).address, exp.vault0);
-    eq(W.openPrefs(live.liveKey, f, exp.prefs).nwc, 'py');
-    const b = bx(exp.nip_priv_b);
-    eq(await NW.nip04Decrypt(exp.nip04, b, bx(exp.nip_pub_a)), 'from python ✓', 'nip04 cross');
-    eq(NW.nip44Decrypt(exp.nip44, NW.nip44ConversationKey(b, bx(exp.nip_pub_a))), 'from python ✓', 'nip44 cross');
   });
 }
 

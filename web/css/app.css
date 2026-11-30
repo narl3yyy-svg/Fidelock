@@ -11,8 +11,6 @@
   --live-soft: rgba(247, 147, 26, 0.12);
   --vault: #3a7bfd;
   --vault-soft: rgba(58, 123, 253, 0.12);
-  --ln: #8b5cf6;
-  --ln-soft: rgba(139, 92, 246, 0.12);
   --good: #16a34a;
   --bad: #dc2626;
   --bad-soft: rgba(220, 38, 38, 0.1);
@@ -29,7 +27,7 @@
     --bg: #0d1117; --bg-2: #111722; --surface: #161c27; --surface-2: #1c2431; --border: #263042;
     --text: #e8edf5; --text-2: #a9b3c4; --text-3: #758197;
     --live-soft: rgba(247, 147, 26, 0.14); --vault: #6ea0ff; --vault-soft: rgba(110, 160, 255, 0.14);
-    --ln: #a78bfa; --ln-soft: rgba(167, 139, 250, 0.14); --good: #22c55e; --bad: #f87171; --bad-soft: rgba(248, 113, 113, 0.12);
+    --good: #22c55e; --bad: #f87171; --bad-soft: rgba(248, 113, 113, 0.12);
     --warn: #fbbf24; --warn-soft: rgba(251, 191, 36, 0.12);
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.25);
     color-scheme: dark;
@@ -39,7 +37,7 @@
   --bg: #0d1117; --bg-2: #111722; --surface: #161c27; --surface-2: #1c2431; --border: #263042;
   --text: #e8edf5; --text-2: #a9b3c4; --text-3: #758197;
   --live-soft: rgba(247, 147, 26, 0.14); --vault: #6ea0ff; --vault-soft: rgba(110, 160, 255, 0.14);
-  --ln: #a78bfa; --ln-soft: rgba(167, 139, 250, 0.14); --good: #22c55e; --bad: #f87171; --bad-soft: rgba(248, 113, 113, 0.12);
+  --good: #22c55e; --bad: #f87171; --bad-soft: rgba(248, 113, 113, 0.12);
   --warn: #fbbf24; --warn-soft: rgba(251, 191, 36, 0.12);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 30px rgba(0, 0, 0, 0.25);
   color-scheme: dark;
@@ -88,7 +86,6 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 .acct .dot { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; flex: none; }
 .acct.live .dot { background: var(--live-soft); color: var(--live); }
 .acct.vault .dot { background: var(--vault-soft); color: var(--vault); }
-.acct.ln .dot { background: var(--ln-soft); color: var(--ln); }
 .acct .meta { flex: 1; min-width: 0; }
 .acct .name { font-weight: 600; }
 .acct .hint { color: var(--text-3); font-size: 13px; }
@@ -139,7 +136,6 @@ textarea.input { resize: vertical; min-height: 84px; font-family: var(--mono); f
 .btn.secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
 .btn.vault { background: var(--vault); color: #fff; }
 .btn.live { background: var(--live); color: #fff; }
-.btn.ln { background: var(--ln); color: #fff; }
 .btn.danger { background: var(--bad); color: #fff; }
 .btn.small { padding: 9px 12px; font-size: 13px; width: auto; border-radius: 10px; }
 .btn.link { background: none; color: var(--text-2); padding: 8px; font-weight: 500; }

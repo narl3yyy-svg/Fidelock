@@ -23,7 +23,6 @@ from fidelock import bip32 as K  # noqa: E402
 from fidelock import tx as T  # noqa: E402
 from fidelock import walletfile as W  # noqa: E402
 from fidelock import engine as G  # noqa: E402
-from fidelock import lightning as L  # noqa: E402
 
 V = json.load(open(os.path.join(HERE, "vectors.json"), encoding="utf-8"))
 bx = bytes.fromhex
@@ -75,16 +74,6 @@ def ripemd160_pure_matches_hashlib():
             return  # OpenSSL without RIPEMD-160; the pure version is then the only one
         eq(C.ripemd160_pure(m).hex(), ref)
     eq(C.ripemd160_pure(b"abc").hex(), "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc", "known vector")
-
-
-@test
-def bip340_vectors():
-    for sk, pk, aux, msg, sig in V["bip340"]:
-        eq(S.schnorr_public_key(bx(sk)).hex().upper(), pk)
-        eq(S.schnorr_sign(bx(msg), bx(sk), bx(aux)).hex().upper(), sig)
-        assert S.schnorr_verify(bx(sig), bx(msg), bx(pk))
-        t = bytearray(bx(sig)); t[3] ^= 1
-        assert not S.schnorr_verify(bytes(t), bx(msg), bx(pk))
 
 
 @test
@@ -151,20 +140,6 @@ def chacha_vectors():
 
 
 @test
-def aes_fips197_and_openssl():
-    rk, nr = C._key_expand(bx("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
-    eq(C._aes_encrypt_block(rk, nr, bx("00112233445566778899aabbccddeeff")).hex(), "8ea2b7ca516745bfeafc49904b496089")
-    eq(C._aes_decrypt_block(rk, nr, bx("8ea2b7ca516745bfeafc49904b496089")).hex(), "00112233445566778899aabbccddeeff")
-    for n in (0, 1, 15, 16, 17, 100):
-        k, iv, m = os.urandom(32), os.urandom(16), os.urandom(n)
-        ct = C.aes_cbc_encrypt(k, iv, m)
-        eq(C.aes_cbc_decrypt(k, iv, ct), m)
-        if have_openssl():
-            r = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-K", k.hex(), "-iv", iv.hex()], input=m, capture_output=True)
-            eq(r.stdout, ct, "openssl aes")
-
-
-@test
 def bip143_vector():
     v = V["bip143"]
     tx = {"version": 1, "locktime": v["locktime"], "inputs": [{"txid": t, "vout": o, "sequence": s} for t, o, s in v["inputs"]],
@@ -196,35 +171,6 @@ def coin_selection_and_signing():
         assert b["fee"] >= signed["vsize"] * (1 + trial)
 
 
-@test
-def nip44_vectors():
-    for a, b, ck in V["nip44"]["conversation_keys"]:
-        eq(L.nip44_conversation_key(bx(a), bx(b)).hex(), ck)
-    for s1, s2, ck, nonce, pt, payload in V["nip44"]["encrypt"]:
-        eq(L.nip44_conversation_key(bx(s1), S.schnorr_public_key(bx(s2))).hex(), ck)
-        eq(L.nip44_encrypt(pt, bx(ck), bx(nonce)), payload)
-        eq(L.nip44_decrypt(payload, bx(ck)), pt)
-    for a, b in V["nip44"]["padded_len"]:
-        eq(L.calc_padded_len(a), b)
-
-
-@test
-def nip04_and_events():
-    a, b = os.urandom(32), os.urandom(32)
-    eq(L.nip04_decrypt(L.nip04_encrypt("héllo", a, S.schnorr_public_key(b)), b, S.schnorr_public_key(a)), "héllo")
-    ev = L.sign_event({"kind": 23194, "created_at": 1700000000, "tags": [["p", "ab" * 32]], "content": "x"}, a)
-    assert L.verify_event(ev)
-    ev["content"] = "y"
-    assert not L.verify_event(ev)
-
-
-@test
-def bolt11_vector():
-    inv = L.decode_invoice(V["bolt11"]["invoice"])
-    eq(inv["amount_sats"], V["bolt11"]["amount_sats"]); eq(inv["description"], V["bolt11"]["description"])
-    eq(inv["expiry"], V["bolt11"]["expiry"]); eq(inv["payment_hash"], V["bolt11"]["payment_hash"])
-
-
 WALLET = {}
 
 
@@ -237,7 +183,7 @@ def wallet_create_unlock_vault():
     raises(lambda: W.unlock_live(f, "wrong password"), "Wrong password")
     W.unlock_vault(f, live, "vault password 2", mat)
     raises(lambda: W.unlock_vault(f, live, "vault password 2", W.make_keyfile()[1]), "not the key file")
-    raises(lambda: W.unlock_vault(f, live, "nope nope nope", mat), "Wrong vault password")
+    raises(lambda: W.unlock_vault(f, live, "nope nope nope", mat), "Wrong password for the vault")
     eq(W.keyfile_material(text.replace("\n", "\r\n").encode()), mat, "CRLF key file")
     WALLET.update(f=f, mat=mat, live=live)
 
@@ -310,7 +256,7 @@ def engine_flow():
     eng.broadcast(eng.sign_live(p1))
     p2 = eng.plan("vault", "live", 300000, 3)
     raises(lambda: eng.sign_live(p2))
-    raises(lambda: eng.sign_vault(p2, f, live, "nope nope nope", mat), "Wrong vault password")
+    raises(lambda: eng.sign_vault(p2, f, live, "nope nope nope", mat), "Wrong password for the vault")
     s2 = eng.sign_vault(p2, f, live, "vault password 2", mat)
     assert len(s2["hex"]) > 100
     p3 = eng.plan("live", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 0, 2, send_max=True)
@@ -329,7 +275,6 @@ def cross(d):
         eng = G.Engine(live.net, live.live_seed, live.vault_pub, FakeChain())
         eq(eng.live.key(0, 0)["address"], exp["live0"]); eq(eng.live.key(1, 0)["address"], exp["live_change0"])
         eq(eng.vault.key(0, 0)["address"], exp["vault0"])
-        eq(W.open_prefs(live.live_key, f, exp["prefs"])["nwc"], "nostr+walletconnect://test")
 
     @test
     def writes_wallet_for_web_app():
@@ -339,13 +284,7 @@ def cross(d):
         open(os.path.join(d, "py-keyfile.fidekey"), "w").write(text)
         live = W.unlock_live(f, "python password")
         eng = G.Engine(live.net, live.live_seed, live.vault_pub, FakeChain())
-        a, b = os.urandom(32), os.urandom(32)
-        ck = L.nip44_conversation_key(a, S.schnorr_public_key(b))
-        json.dump({"live0": eng.live.key(0, 0)["address"], "vault0": eng.vault.key(0, 0)["address"],
-                   "nip_priv_b": b.hex(), "nip_pub_a": S.schnorr_public_key(a).hex(),
-                   "nip04": L.nip04_encrypt("from python ✓", a, S.schnorr_public_key(b)),
-                   "nip44": L.nip44_encrypt("from python ✓", ck),
-                   "prefs": W.seal_prefs(live.live_key, f, {"nwc": "py"})}, open(os.path.join(d, "py-expected.json"), "w"))
+        json.dump({"live0": eng.live.key(0, 0)["address"], "vault0": eng.vault.key(0, 0)["address"]}, open(os.path.join(d, "py-expected.json"), "w"))
 
 
 if "--cross" in sys.argv:

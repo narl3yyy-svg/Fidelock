@@ -10,10 +10,9 @@ from . import __version__
 from .encoding import get_network, is_valid_address
 from .esplora import Esplora
 from .engine import Engine
-from .lightning import NwcClient, decode_invoice, looks_like_invoice, looks_like_lightning_address, invoice_from_lightning_address, parse_nwc_uri
 from .store import wallet_path, read_text, atomic_write, set_aside, load_prefs, save_prefs, copy_verified, data_dir
 from .walletfile import (create_wallet, parse_wallet_file, serialize_wallet_file, unlock_live, make_keyfile,
-                         keyfile_material, new_keyfile_material, seal_prefs, open_prefs, WrongSecretError, MIN_PASSWORD)
+                         keyfile_material, new_keyfile_material, WrongSecretError, MIN_PASSWORD)
 
 USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
@@ -119,26 +118,6 @@ class Ctx:
             eng.sync()
         return eng
 
-    def secret(self):
-        live = self.unlock()
-        box = self.prefs.get("secret")
-        if not box:
-            return {}
-        try:
-            return open_prefs(live.live_key, self.file, box)
-        except Exception:
-            return {}
-
-    def save_secret(self, obj):
-        self.prefs["secret"] = seal_prefs(self.unlock().live_key, self.file, obj)
-        save_prefs(self.prefs)
-
-    def nwc(self):
-        uri = self.secret().get("nwc")
-        if not uri:
-            raise Fail("No Lightning wallet connected. Run: fidelock lightning connect")
-        return NwcClient(uri)
-
     def fee_rate(self, eng):
         f = self.args.fee
         if f and f.isdigit():
@@ -230,14 +209,7 @@ def cmd_balance(ctx, a):
     for name, acct, col in lines:
         extra = f"  {dim(sats(acct.pending, True) + ' pending')}" if acct.pending else ""
         print(f"{col(name.ljust(12))} {sats(acct.total):>22}{extra}")
-    ln = None
-    if ctx.secret().get("nwc"):
-        try:
-            ln = ctx.nwc().get_balance()
-            print(f"{c('Lightning'.ljust(12), '35')} {sats(ln):>22}")
-        except Exception as e:
-            print(f"{c('Lightning'.ljust(12), '35')} {red('not reachable: ' + str(e))}")
-    print(bold(f"{'Total'.ljust(12)} {sats(total + (ln or 0)):>22}"))
+    print(bold(f"{'Total'.ljust(12)} {sats(total):>22}"))
 
 
 def cmd_receive(ctx, a):
@@ -279,8 +251,6 @@ def _review_and_send(ctx, eng, plan, keyfile_path=None):
 
 def cmd_send(ctx, a):
     dest = a.destination.strip()
-    if looks_like_invoice(dest) or looks_like_lightning_address(dest) or a.lightning:
-        return lightning_pay(ctx, dest, a.amount)
     amount = parse_amount(a.amount) if a.amount else None
     if a.amount is None:
         raise Fail("Give an amount in BTC, for example 0.0005, or max.")
@@ -361,85 +331,13 @@ def cmd_server(ctx, a):
     print("Blockchain servers: " + ", ".join(ctx.servers()))
 
 
-# ---------- lightning ----------
-def lightning_pay(ctx, dest, amount_text):
-    client = ctx.nwc()
-    dest = dest.strip()
-    if dest.lower().startswith("lightning:"):
-        dest = dest[10:]
-    amount = None
-    if looks_like_lightning_address(dest):
-        amount = parse_amount(amount_text or "")
-        if amount is None:
-            raise Fail("Give an amount in BTC for a Lightning address, for example 0.00002.")
-        invoice = invoice_from_lightning_address(dest, amount)
-    else:
-        invoice = dest
-    inv = decode_invoice(invoice)
-    if (inv["network"] == "mainnet") != (ctx.file["network"] == "mainnet"):
-        raise Fail("This invoice is for a different Bitcoin network.")
-    if inv["expired"]:
-        raise Fail("This invoice has expired. Ask for a new one.")
-    pay_amount = None
-    if inv["amount_sats"] is None:
-        if not amount_text:
-            raise Fail("This invoice has no amount. Add one in BTC, for example: fidelock send <invoice> 0.00001")
-        pay_amount = parse_amount(amount_text)
-        shown = pay_amount
-    else:
-        shown = inv["amount_sats"]
-    print(f"\n  Lightning payment {bold(sats(shown))}")
-    if inv["description"]:
-        print(f"  Note    {inv['description']}")
-    print(f"  To      {dest if looks_like_lightning_address(dest) else (inv['payee'] or 'invoice')[:20] + '…'}\n")
-    if not ctx.args.yes and not confirm("Pay this invoice?"):
-        print("Cancelled. Nothing was paid.")
-        return
-    r = client.pay_invoice(invoice, pay_amount)
-    print(green("Paid.") + (f" Fee {sats(-(-int(r.get('fees_paid', 0)) // 1000))}" if r.get("fees_paid") else ""))
-
-
-def cmd_lightning(ctx, a):
-    if a.action == "connect":
-        uri = a.value or getpass.getpass("Paste the nostr+walletconnect:// link (hidden): ")
-        parse_nwc_uri(uri)
-        bal = NwcClient(uri).get_balance()
-        s = ctx.secret()
-        s["nwc"] = uri.strip()
-        ctx.save_secret(s)
-        print(green(f"Lightning connected. Balance {sats(bal)}"))
-    elif a.action == "disconnect":
-        s = ctx.secret()
-        s.pop("nwc", None)
-        ctx.save_secret(s)
-        print("Lightning disconnected.")
-    elif a.action == "balance":
-        print(sats(ctx.nwc().get_balance()))
-    elif a.action == "invoice":
-        if not a.value:
-            raise Fail("Give an amount in BTC: fidelock lightning invoice 0.0001 'coffee'")
-        amount = parse_amount(a.value)
-        r = ctx.nwc().make_invoice(amount, a.extra or "")
-        print(bold(r["invoice"]))
-    elif a.action == "pay":
-        if not a.value:
-            raise Fail("Give an invoice or Lightning address.")
-        lightning_pay(ctx, a.value, a.extra)
-    elif a.action == "history":
-        for t in ctx.nwc().list_transactions(20):
-            amt = int(t.get("amount", 0)) // 1000
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(t.get("settled_at") or t.get("created_at") or 0))
-            sign = 1 if t.get("type") == "incoming" else -1
-            print(f"{when}  {sats(sign * amt, True):>18}  {t.get('description', '')[:50]}")
-
-
 def cmd_gui(ctx, a):
     from .desktop import run
     run(show=not a.no_window, port=a.port, browser=a.browser)
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="fidelock", description="Fidelock: self-custody Bitcoin with a cold vault and Lightning.")
+    p = argparse.ArgumentParser(prog="fidelock", description="Fidelock: self-custody Bitcoin with a live wallet and a cold vault.")
     p.add_argument("--version", action="version", version=f"fidelock {__version__}")
     p.add_argument("--wallet", help="use a wallet file at this path instead of the default")
     p.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
@@ -456,13 +354,12 @@ def build_parser():
     sub.add_parser("balance", help="show balances").set_defaults(fn=cmd_balance)
     s = sub.add_parser("receive", help="show an address to receive bitcoin")
     s.add_argument("--vault", action="store_true", help="receive straight into the cold vault"); s.set_defaults(fn=cmd_receive)
-    s = sub.add_parser("send", help="send bitcoin or pay a Lightning invoice")
-    s.add_argument("destination", help="Bitcoin address, Lightning invoice or Lightning address")
+    s = sub.add_parser("send", help="send bitcoin")
+    s.add_argument("destination", help="Bitcoin address")
     s.add_argument("amount", nargs="?", help="amount in BTC, for example 0.0005, or max")
     s.add_argument("--from", dest="source", default="live", choices=["live", "vault"])
     s.add_argument("--fee", help="fast, normal, slow, or a number in sat/vB")
     s.add_argument("--keyfile", help="vault key file (when sending from the vault)")
-    s.add_argument("--lightning", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_send)
     s = sub.add_parser("move", help="move between the live wallet and the cold vault")
     s.add_argument("direction", choices=["to-vault", "to-live"])
@@ -480,9 +377,6 @@ def build_parser():
     s.add_argument("path"); s.set_defaults(fn=cmd_keyfile)
     s = sub.add_parser("server", help="show or set the blockchain servers")
     s.add_argument("urls", nargs="*"); s.add_argument("--default", action="store_true"); s.set_defaults(fn=cmd_server)
-    s = sub.add_parser("lightning", help="Lightning: connect, balance, invoice, pay, history, disconnect")
-    s.add_argument("action", choices=["connect", "disconnect", "balance", "invoice", "pay", "history"])
-    s.add_argument("value", nargs="?"); s.add_argument("extra", nargs="?"); s.set_defaults(fn=cmd_lightning)
     s = sub.add_parser("gui", help="open the desktop app")
     s.add_argument("--no-window", action="store_true", help="only print the address to open")
     s.add_argument("--port", type=int, default=0)

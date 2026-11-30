@@ -158,7 +158,7 @@ export async function unlockVault(file, live, vaultPassword, keyfile) {
   const vk = vaultKey(await passwordKey(vaultPassword, file.vault.kdf), keyfile);
   let payload;
   try { payload = open(vk, file, 'vault', file.vault); } catch (e) {
-    if (e instanceof WrongSecretError) throw new WrongSecretError('Wrong vault password.');
+    if (e instanceof WrongSecretError) throw new WrongSecretError('Wrong password for the vault.');
     throw e;
   } finally { wipe(vk); }
   const seed = hexToBytes(payload.seed);
@@ -169,8 +169,3 @@ export async function unlockVault(file, live, vaultPassword, keyfile) {
   }
   return seed;
 }
-
-// ---------- encrypted preferences (Lightning connection, etc.) ----------
-export function prefsKey(liveKey) { return hmacSha256(liveKey, utf8('fidelock-prefs-v1')); }
-export function sealPrefs(liveKey, file, obj) { return seal(prefsKey(liveKey), file, 'prefs', obj); }
-export function openPrefs(liveKey, file, box) { return open(prefsKey(liveKey), file, 'prefs', box); }

@@ -20,14 +20,13 @@
 * Use a long password (four or more random words work well).
 * Keep the key file off the computer you use every day, and never use a public key
   (such as a `.pub` file) as the key file: Fidelock refuses them for new wallets.
-* Give your Lightning connection a budget (see docs/LIGHTNING.md).
 * Test with a small amount first.
 
 ## Cryptography
 
 All primitives are implemented in this repository in both JavaScript and Python, tested
-against official vectors (BIP32, BIP84, BIP143, BIP340, RFC 6979, draft-irtf-cfrg-xchacha,
-NIP-44, BOLT 11) and cross-checked against OpenSSL. Signatures use RFC 6979 deterministic
+against official vectors (BIP32, BIP84, BIP143, RFC 6979, draft-irtf-cfrg-xchacha) and
+cross-checked against OpenSSL. Signatures use RFC 6979 deterministic
 nonces with low-S, and every signature is verified again before a transaction is broadcast.
 Fidelock is not audited by a third party.
 

@@ -34,7 +34,7 @@ export function bech32Encode(hrp, words, spec) {
   return out;
 }
 
-// limit = 90 for addresses (BIP173); Lightning invoices have no practical limit.
+// limit = 90 for addresses (BIP173).
 export function bech32Decode(str, limit = 90) {
   if (str.length > limit) throw new Error('bech32 string too long');
   if (str !== str.toLowerCase() && str !== str.toUpperCase()) throw new Error('mixed case');

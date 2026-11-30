@@ -1,8 +1,8 @@
-// secp256k1: public keys, ECDSA (RFC 6979, low-S), BIP340 Schnorr and ECDH.
+// secp256k1: public keys and ECDSA signatures (RFC 6979, low-S).
 // No dependencies.
 
 import { bytesToBigInt, bigIntToBytes, concat, equalBytes } from './bytes.js';
-import { hmacSha256, taggedHash } from './hash.js';
+import { hmacSha256 } from './hash.js';
 
 export const P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
 export const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
@@ -191,52 +191,6 @@ function derInt(n) {
 export function signatureToDER({ r, s }) {
   const body = concat(derInt(r), derInt(s));
   return concat(Uint8Array.of(0x30, body.length), body);
-}
-
-// ---------- BIP340 Schnorr ----------
-export function schnorrPublicKey(priv) {
-  const pt = affine(mul(G, privToInt(priv)));
-  return bigIntToBytes(pt[0], 32);
-}
-
-export function schnorrSign(msg, priv, auxRand) {
-  if (auxRand.length !== 32) throw new Error('aux must be 32 bytes');
-  const d0 = privToInt(priv);
-  const Pt = affine(mul(G, d0));
-  const d = (Pt[1] & 1n) === 0n ? d0 : N - d0;
-  const px = bigIntToBytes(Pt[0], 32);
-  const auxHash = taggedHash('BIP0340/aux', auxRand);
-  const t = bigIntToBytes(d, 32).map((b, i) => b ^ auxHash[i]);
-  const k0 = mod(bytesToBigInt(taggedHash('BIP0340/nonce', t, px, msg)), N);
-  if (k0 === 0n) throw new Error('nonce is zero');
-  const R = affine(mul(G, k0));
-  const k = (R[1] & 1n) === 0n ? k0 : N - k0;
-  const rx = bigIntToBytes(R[0], 32);
-  const e = mod(bytesToBigInt(taggedHash('BIP0340/challenge', rx, px, msg)), N);
-  const sig = concat(rx, bigIntToBytes(mod(k + e * d, N), 32));
-  if (!schnorrVerify(sig, msg, px)) throw new Error('signature self-check failed');
-  return sig;
-}
-
-export function schnorrVerify(sig, msg, pubX) {
-  if (sig.length !== 64 || pubX.length !== 32) return false;
-  let Pt;
-  try { Pt = liftX(bytesToBigInt(pubX)); } catch { return false; }
-  const r = bytesToBigInt(sig.subarray(0, 32));
-  const s = bytesToBigInt(sig.subarray(32));
-  if (r >= P || s >= N) return false;
-  const e = mod(bytesToBigInt(taggedHash('BIP0340/challenge', sig.subarray(0, 32), pubX, msg)), N);
-  const R = affine(add(mul(G, s), mul([Pt[0], Pt[1], 1n], N - e)));
-  if (!R || (R[1] & 1n) !== 0n || R[0] !== r) return false;
-  return true;
-}
-
-// ECDH: x coordinate of priv * pub. pub is a 32-byte x-only key or a SEC1 encoding.
-export function ecdhX(priv, pub) {
-  const pt = pub.length === 32 ? liftX(bytesToBigInt(pub)) : decodePoint(pub);
-  const r = affine(mul([pt[0], pt[1], 1n], privToInt(priv)));
-  if (!r) throw new Error('invalid shared point');
-  return bigIntToBytes(r[0], 32);
 }
 
 export { equalBytes };
