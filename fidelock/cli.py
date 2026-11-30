@@ -9,6 +9,7 @@ import time
 from . import __version__
 from .encoding import get_network, is_valid_address
 from .esplora import Esplora
+from .price import fetch_usd_price, format_usd
 from .engine import Engine
 from .store import wallet_path, read_text, atomic_write, set_aside, load_prefs, save_prefs, copy_verified, data_dir
 from .walletfile import (create_wallet, parse_wallet_file, serialize_wallet_file, unlock_live, make_keyfile,
@@ -204,12 +205,16 @@ def cmd_info(ctx, a):
 
 def cmd_balance(ctx, a):
     eng = ctx.engine()
+    price = fetch_usd_price() if ctx.prefs["settings"].get("showUsd", True) else None
+    usd = (lambda n: f"  {dim('≈ ' + format_usd(n, price[0]))}") if price else (lambda n: "")
     lines = [("Live wallet", eng.live, orange), ("Cold vault", eng.vault, blue)]
     total = eng.live.total + eng.vault.total
     for name, acct, col in lines:
         extra = f"  {dim(sats(acct.pending, True) + ' pending')}" if acct.pending else ""
-        print(f"{col(name.ljust(12))} {sats(acct.total):>22}{extra}")
-    print(bold(f"{'Total'.ljust(12)} {sats(total):>22}"))
+        print(f"{col(name.ljust(12))} {sats(acct.total):>22}{usd(acct.total)}{extra}")
+    print(bold(f"{'Total'.ljust(12)} {sats(total):>22}") + usd(total))
+    if price:
+        print(dim(f"1 BTC ≈ {format_usd(100_000_000, price[0])} ({price[1]})"))
 
 
 def cmd_receive(ctx, a):
@@ -224,16 +229,18 @@ def cmd_receive(ctx, a):
 def _review_and_send(ctx, eng, plan, keyfile_path=None):
     to = {"live": "your live wallet", "vault": "your cold vault"}.get(plan["to"], plan["recipient"]["address"])
     rate = -(-plan["fee"] // plan["vsize"])
+    price = fetch_usd_price() if ctx.prefs["settings"].get("showUsd", True) else None
+    usd = (lambda n: f" (≈ {format_usd(n, price[0])})") if price else (lambda n: "")
     print()
     print(f"  From    {'Cold vault' if plan['from'] == 'vault' else 'Live wallet'}")
     print(f"  To      {to}")
-    print(f"  Amount  {sats(plan['amount'])}")
-    print(f"  Fee     {sats(plan['fee'])} ({rate} sat/vB)")
-    print(f"  Total   {bold(sats(plan['amount'] + plan['fee']))}")
+    print(f"  Amount  {sats(plan['amount'])}{usd(plan['amount'])}")
+    print(f"  Fee     {sats(plan['fee'])}{usd(plan['fee'])}")
+    print(f"  Total   {bold(sats(plan['amount'] + plan['fee']))}{usd(plan['amount'] + plan['fee'])}")
     if plan["fee"] > plan["amount"] * 0.1:
         print(orange(f"  The fee is {round(plan['fee'] / plan['amount'] * 100)}% of the amount."))
     if rate > 150:
-        print(orange(f"  {rate} sat/vB is unusually high. Use --fee to pick a lower rate."))
+        print(orange("  This network fee is unusually high right now. Use --fee normal or --fee slow unless you need it fast."))
     print()
     if not ctx.args.yes and not confirm("Send this transaction?"):
         print("Cancelled. Nothing was sent.")
@@ -358,13 +365,13 @@ def build_parser():
     s.add_argument("destination", help="Bitcoin address")
     s.add_argument("amount", nargs="?", help="amount in BTC, for example 0.0005, or max")
     s.add_argument("--from", dest="source", default="live", choices=["live", "vault"])
-    s.add_argument("--fee", help="fast, normal, slow, or a number in sat/vB")
+    s.add_argument("--fee", help="fast (about 10 min), normal (about 1 hour, default) or slow (about 1 day); advanced: a fee rate in sat/vB")
     s.add_argument("--keyfile", help="vault key file (when sending from the vault)")
     s.set_defaults(fn=cmd_send)
     s = sub.add_parser("move", help="move between the live wallet and the cold vault")
     s.add_argument("direction", choices=["to-vault", "to-live"])
     s.add_argument("amount", help="amount in BTC, for example 0.0005, or max")
-    s.add_argument("--fee", help="fast, normal, slow, or a number in sat/vB")
+    s.add_argument("--fee", help="fast (about 10 min), normal (about 1 hour, default) or slow (about 1 day); advanced: a fee rate in sat/vB")
     s.add_argument("--keyfile", help="vault key file (for to-live)")
     s.set_defaults(fn=cmd_move)
     s = sub.add_parser("history", help="recent activity")

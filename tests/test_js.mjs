@@ -22,6 +22,7 @@ const T = await core('tx.js');
 const W = await core('walletfile.js');
 const G = await core('engine.js');
 const Q = await core('qr.js');
+const PR = await core('price.js');
 const { bytesToHex: hx, hexToBytes: bx, randomBytes, utf8 } = B;
 
 let passed = 0, failed = 0;
@@ -135,6 +136,11 @@ await test('coin selection and signing', () => {
     if (!sendMax) eq(built.tx.outputs[0].value, recipient.value, 'amount');
     for (const o of built.tx.outputs) ok(o.value >= 294, 'no dust outputs');
   }
+});
+await test('USD formatting', () => {
+  eq(PR.formatUsd(4000, 59930), '$2.40'); eq(PR.formatUsd(10, 59930), '<$0.01'); eq(PR.formatUsd(0, 59930), '$0.00');
+  eq(PR.formatUsd(100000000, 59930.5), '$59,930.50'); eq(PR.formatUsd(-150000000, 60000), '-$90,000.00');
+  ok(PR.saneUsd(60000) && !PR.saneUsd(0) && !PR.saneUsd(NaN) && !PR.saneUsd(1e9));
 });
 await test('QR code structure', () => {
   const caps = { 1: 14, 2: 26, 5: 84, 10: 213, 15: 412, 20: 666, 25: 997, 40: 2331 };

@@ -79,6 +79,8 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 .total .label { color: var(--text-3); font-size: 13px; font-weight: 500; }
 .total .amount { font-size: 38px; font-weight: 700; letter-spacing: -0.03em; margin: 4px 0 2px; font-variant-numeric: tabular-nums; }
 .total .sub { color: var(--text-3); font-size: 13px; }
+.total .usd { color: var(--text-2); font-size: 17px; font-weight: 500; font-variant-numeric: tabular-nums; margin-bottom: 6px; }
+.total .price { margin-top: 4px; font-size: 12px; }
 
 .accounts { display: grid; gap: 12px; }
 .acct { display: flex; align-items: center; gap: 14px; padding: 16px 18px; cursor: pointer; text-align: left; width: 100%; }
@@ -110,7 +112,8 @@ svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-widt
 .row .amt { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pos { color: var(--good); }
 .empty { color: var(--text-3); text-align: center; padding: 26px 18px; font-size: 14px; }
-.row a.tx { color: inherit; text-decoration: none; }
+a.row.tx { color: inherit; text-decoration: none; }
+a.row.tx:hover { background: var(--surface-2); }
 
 /* ---------- forms ---------- */
 h1 { font-size: 26px; letter-spacing: -0.02em; margin: 0 0 6px; }
@@ -175,10 +178,10 @@ textarea.input { resize: vertical; min-height: 84px; font-family: var(--mono); f
 .qr img { display: block; width: 100%; height: auto; image-rendering: pixelated; }
 .addr { font-family: var(--mono); font-size: 14px; word-break: break-all; text-align: center; padding: 12px; background: var(--surface-2); border-radius: 12px; border: 1px solid var(--border); user-select: all; }
 
-.chips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.chips { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .chip { flex: 1; padding: 10px 6px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface-2); cursor: pointer; text-align: center; }
 .chip b { display: block; font-size: 14px; }
-.chip small { color: var(--text-3); font-size: 12px; }
+.chip small { display: block; color: var(--text-3); font-size: 12px; }
 .chip.on { border-color: var(--vault); box-shadow: 0 0 0 2px var(--focus); background: var(--surface); }
 
 /* ---------- sheet (modal) ---------- */
@@ -213,3 +216,4 @@ textarea.input { resize: vertical; min-height: 84px; font-family: var(--mono); f
 video.scan { width: 100%; border-radius: 16px; background: #000; }
 .footer { text-align: center; color: var(--text-3); font-size: 12px; margin-top: 28px; }
 .footer button { background: none; border: none; color: var(--text-3); cursor: pointer; text-decoration: underline; font-size: 12px; }
+details > summary { cursor: pointer; }

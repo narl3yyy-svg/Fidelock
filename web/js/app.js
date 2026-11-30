@@ -11,8 +11,10 @@ import {
   WrongSecretError, MIN_PASSWORD,
 } from './core/walletfile.js';
 import { qrSvg } from './core/qr.js';
+import { estimateVsize } from './core/tx.js';
+import { fetchUsdPrice, formatUsd, saneUsd } from './core/price.js';
 
-export const VERSION = '1.0.6';
+export const VERSION = '1.0.7';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -52,7 +54,7 @@ window.addEventListener('hashchange', () => {
   else route();
 });
 
-const DEFAULT_SETTINGS = { theme: 'system', lockMinutes: 10, servers: null };
+const DEFAULT_SETTINGS = { theme: 'system', lockMinutes: 10, servers: null, showUsd: true };
 // Amounts are always shown and entered in BTC.
 const settings = () => ({ ...DEFAULT_SETTINGS, ...((S.prefs && S.prefs.settings) || {}), unit: 'btc' });
 
@@ -74,13 +76,22 @@ function parseAmount(text) {
   return sats;
 }
 const btcText = (sats) => (sats / 1e8).toFixed(8);
-const usdFmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
-function fmtUsd(sats) { return S.usd ? usdFmt.format((sats / 1e8) * S.usd) : ''; }
-async function loadPrice() {
-  if (!S.engine || getNetwork(S.file.network).name !== 'mainnet') return;
-  if (S.usd && Date.now() - S.usdAt < 10 * 60 * 1000) return;
-  const p = await S.engine.esplora.usdPrice().catch(() => null);
-  if (p) Object.assign(S, { usd: p, usdAt: Date.now() });
+// Dollar value of an amount, or '' when the price is unknown or dollars are turned off.
+function fmtUsd(sats) { return S.usd && settings().showUsd ? formatUsd(sats, S.usd) : ''; }
+// The price comes from your blockchain server first (mempool.space publishes it), then
+// from Coinbase or Kraken. It is refreshed with your balance, at most every 2 minutes.
+async function loadPrice(force = false) {
+  if (!S.engine || getNetwork(S.file.network).name !== 'mainnet' || !settings().showUsd) return;
+  if (!force && S.usd && Date.now() - S.usdAt < 2 * 60 * 1000) return;
+  let usd = await S.engine.esplora.usdPrice().catch(() => null);
+  let source = null;
+  if (usd && saneUsd(usd)) {
+    try { source = new URL(S.engine.esplora.servers[S.engine.esplora.active] || S.engine.esplora.servers[0]).hostname; } catch { source = 'your server'; }
+  } else {
+    const p = await fetchUsdPrice().catch(() => null);
+    if (p) ({ usd, source } = p); else usd = null;
+  }
+  if (usd) Object.assign(S, { usd, usdAt: Date.now(), usdSource: source });
 }
 
 // The amount box used by Send and Move. Type an amount in BTC, or press Max to fill in
@@ -97,7 +108,7 @@ function amountField(estimateMax) {
     let sats = 0;
     try { sats = amt.value.trim() ? parseAmount(amt.value) : 0; } catch { info.textContent = 'Enter the amount in BTC, for example 0.0005.'; return; }
     const usd = sats ? fmtUsd(sats) : '';
-    info.textContent = max ? `Everything available, after the network fee${usd ? ` · ≈ ${usd}` : ''}` : usd ? `≈ ${usd}` : S.usd ? `1 BTC ≈ ${usdFmt.format(S.usd)}` : '';
+    info.textContent = max ? `Everything available, after the network fee${usd ? ` · ≈ ${usd}` : ''}` : usd ? `≈ ${usd}` : fmtUsd(1e8) ? `1 BTC ≈ ${fmtUsd(1e8)}` : '';
   };
   const leaveMax = () => {
     max = false;
@@ -451,6 +462,7 @@ async function refresh(full = true) {
   const tasks = [
     S.engine.sync(full).then(() => { S.syncError = null; }).catch((e) => { S.syncError = e.message; }),
     S.engine.esplora.feeRates().then((f) => { S.fees = f; }).catch(() => {}),
+    loadPrice(full),
   ];
   await Promise.all(tasks);
   S.syncing = false;
@@ -471,10 +483,13 @@ function renderHome() {
   const refreshBtn = h('button', { class: 'icon-btn' + (S.syncing ? ' spin' : ''), 'aria-label': 'Refresh', title: 'Refresh', onclick: () => refresh() }, icon('refresh'));
   const pending = e.live.pending + e.vault.pending;
 
-  const acct = (cls, ic, name, hint, bal, sub, onclick) =>
+  const acct = (cls, ic, name, hint, sats, pend, onclick) =>
     h('button', { class: `card acct ${cls}`, onclick }, h('div', { class: 'dot' }, icon(ic)),
       h('div', { class: 'meta' }, h('div', { class: 'name' }, name), h('div', { class: 'hint' }, hint)),
-      h('div', { class: 'bal' }, bal, sub ? h('small', null, sub) : null));
+      h('div', { class: 'bal' }, synced ? fmtSats(sats) : '…',
+        synced && fmtUsd(sats) ? h('small', null, '≈ ' + fmtUsd(sats)) : null,
+        synced && pend ? h('small', null, `${fmtSats(pend, undefined, true)} pending`) : null));
+  const totalUsd = synced ? fmtUsd(total) : '';
 
   screen(
     h('div', { class: 'top' },
@@ -487,14 +502,16 @@ function renderHome() {
       h('div', { class: 'card total' },
         h('div', { class: 'label' }, 'Total balance'),
         h('div', { class: 'amount' }, synced ? fmtSats(total) : '…'),
-        h('div', { class: 'sub' }, !synced ? 'Checking the blockchain…' : pending ? `${fmtSats(pending, undefined, true)} waiting for confirmation` : 'All confirmed')),
+        totalUsd ? h('div', { class: 'usd' }, '≈ ' + totalUsd) : null,
+        h('div', { class: 'sub' }, !synced ? 'Checking the blockchain…' : pending ? `${fmtSats(pending, undefined, true)} waiting for confirmation` : 'All confirmed'),
+        fmtUsd(1e8) ? h('div', { class: 'sub price' }, `1 BTC ≈ ${fmtUsd(1e8)}${S.usdSource ? ' · ' + S.usdSource : ''}`) : null),
       h('div', { class: 'actions' },
         h('button', { class: 'action', onclick: () => openReceive('live') }, icon('receive'), 'Receive'),
         h('button', { class: 'action', onclick: () => openSend() }, icon('send'), 'Send'),
         h('button', { class: 'action', onclick: () => openMove() }, icon('move'), 'Move')),
       h('div', { class: 'accounts' },
-        acct('live', 'wallet', 'Live wallet', 'Ready to spend', synced ? fmtSats(e.live.total) : '…', e.live.pending ? `${fmtSats(e.live.pending, undefined, true)} pending` : null, () => openReceive('live')),
-        acct('vault', 'shield', 'Cold vault', 'Needs your password + key file', synced ? fmtSats(e.vault.total) : '…', e.vault.pending ? `${fmtSats(e.vault.pending, undefined, true)} pending` : null, () => openReceive('vault')))),
+        acct('live', 'wallet', 'Live wallet', 'Ready to spend', e.live.total, e.live.pending, () => openReceive('live')),
+        acct('vault', 'shield', 'Cold vault', 'Needs your password + key file', e.vault.total, e.vault.pending, () => openReceive('vault')))),
     h('div', { class: 'section-title' }, 'Activity'),
     activity(),
     footer());
@@ -553,21 +570,35 @@ function openReceive(which = 'live') {
 }
 
 // ---------- fee picker ----------
+// Fee choice in plain words: how long it takes and roughly what it costs. The cost is
+// for a typical payment; the exact fee is shown on the review screen before sending.
+const TYPICAL_VSIZE = estimateVsize(1, [new Uint8Array(22), new Uint8Array(22)]);
 function feePicker(onChange) {
   const f = S.fees || { fast: 10, normal: 5, slow: 2 };
   let pick = 'normal';
-  const custom = h('input', { class: 'input hidden', inputmode: 'numeric', placeholder: 'sat/vB, for example 3', style: 'margin-top:8px' });
+  const cost = (rate) => {
+    const sats = Math.ceil(rate * TYPICAL_VSIZE);
+    return fmtUsd(sats) ? `about ${fmtUsd(sats)}` : `about ${fmtSats(sats)}`;
+  };
+  const custom = h('input', { class: 'input', inputmode: 'numeric', placeholder: 'for example 3' });
   const wrap = h('div', { class: 'chips' });
-  const render = () => wrap.replaceChildren(...[['fast', 'Fast', '~10 min'], ['normal', 'Normal', '~1 hour'], ['slow', 'Slow', '~1 day'], ['custom', 'Custom', 'sat/vB']].map(([k, label, eta]) =>
-    h('button', { type: 'button', class: 'chip' + (k === pick ? ' on' : ''), onclick: () => { pick = k; custom.classList.toggle('hidden', k !== 'custom'); render(); if (k === 'custom') custom.focus(); onChange && onChange(); } },
-      h('b', null, label), h('small', null, k === 'custom' ? eta : `${f[k]} sat/vB · ${eta}`))));
+  const render = () => wrap.replaceChildren(...[['fast', 'Fast', 'about 10 minutes'], ['normal', 'Normal', 'about 1 hour'], ['slow', 'Slow', 'about 1 day']].map(([k, label, eta]) =>
+    h('button', { type: 'button', class: 'chip' + (k === pick ? ' on' : ''), onclick: () => { pick = k; custom.value = ''; render(); onChange && onChange(); } },
+      h('b', null, label), h('small', null, eta), h('small', null, cost(f[k])))));
+  custom.addEventListener('input', () => { pick = custom.value.trim() ? 'custom' : 'normal'; render(); onChange && onChange(); });
   render();
+  const advanced = h('details', { class: 'small' }, h('summary', { class: 'muted' }, 'Advanced: set the fee rate yourself'),
+    h('div', { class: 'stack', style: 'margin-top:8px' },
+      h('p', { class: 'muted' }, 'The fee rate is how many satoshis (0.00000001 BTC) you pay for each unit of the payment\'s size, called sat/vB. Most people never need this.'),
+      h('label', { class: 'field' }, h('span', null, 'Fee rate (sat/vB)'), custom)));
   return {
-    el: h('div', { class: 'field' }, h('span', null, 'Network fee'), wrap, custom),
+    el: h('div', { class: 'field' }, h('span', null, 'Speed'), wrap,
+      h('p', { class: 'small muted', style: 'margin-top:8px' }, 'A higher fee gets your payment confirmed sooner. You see the exact fee before you send.'),
+      advanced),
     rate: () => {
       if (pick !== 'custom') return f[pick];
       const v = Number(custom.value.trim());
-      if (!Number.isInteger(v) || v < 1 || v > 1000) throw new Error('Enter a custom fee between 1 and 1000 sat/vB.');
+      if (!Number.isInteger(v) || v < 1 || v > 1000) throw new Error('Enter a fee rate between 1 and 1000, or pick Fast, Normal or Slow.');
       return v;
     },
   };
@@ -624,11 +655,11 @@ function reviewOnchain(sh, plan, back) {
     h('div', { class: 'card' },
       kv('To', dest, plan.to !== 'live' && plan.to !== 'vault'),
       kv('From', plan.from === 'vault' ? 'Cold vault' : 'Live wallet'),
-      kv('Amount', fmtSats(plan.amount) + (S.usd ? ` · ≈ ${fmtUsd(plan.amount)}` : '')),
-      kv('Network fee', `${fmtSats(plan.fee)} · ${Math.ceil(plan.fee / plan.vsize)} sat/vB` + (S.usd ? ` · ≈ ${fmtUsd(plan.fee)}` : '')),
-      kv('Total', fmtSats(plan.amount + plan.fee) + (S.usd ? ` · ≈ ${fmtUsd(plan.amount + plan.fee)}` : ''))),
+      kv('Amount', fmtSats(plan.amount) + (fmtUsd(plan.amount) ? ` · ≈ ${fmtUsd(plan.amount)}` : '')),
+      kv('Network fee', fmtSats(plan.fee) + (fmtUsd(plan.fee) ? ` · ≈ ${fmtUsd(plan.fee)}` : '')),
+      kv('Total', fmtSats(plan.amount + plan.fee) + (fmtUsd(plan.amount + plan.fee) ? ` · ≈ ${fmtUsd(plan.amount + plan.fee)}` : ''))),
     pct > 0.1 ? note('warn', `The fee is ${Math.round(pct * 100)}% of the amount. Consider sending a larger amount or a slower fee.`) : null,
-    plan.fee / plan.vsize > 150 ? note('warn', `This fee rate (${Math.ceil(plan.fee / plan.vsize)} sat/vB) is unusually high. Go back and pick a lower or custom fee unless you are sure.`) : null,
+    plan.fee / plan.vsize > 150 ? note('warn', 'This network fee is unusually high right now. Go back and choose Normal or Slow unless you need it to confirm fast.') : null,
     plan.to !== 'live' && plan.to !== 'vault' ? note('warn', 'Check the address carefully. Bitcoin payments cannot be reversed.') : null,
     auth ? auth.el : null, err, send);
 }
@@ -772,6 +803,13 @@ function openSettings() {
 
   // Display
   const display = h('div', { class: 'card stack' }, h('h2', null, 'Display'),
+    h('div', { class: 'field' }, h('span', null, 'US dollar value'),
+      seg([{ value: 'on', label: 'Show' }, { value: 'off', label: 'Hide' }], st.showUsd ? 'on' : 'off', async (v) => {
+        await saveSetting('showUsd', v === 'on');
+        if (v === 'on') await loadPrice(true);
+        renderHome();
+      }),
+      h('p', { class: 'small muted', style: 'margin-top:8px' }, 'Shown next to your BTC amounts. The price comes from your blockchain server (mempool.space), or from Coinbase or Kraken if it does not offer one. Payments are always made in BTC.')),
     h('div', { class: 'field' }, h('span', null, 'Theme'), seg([{ value: 'system', label: 'System' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }], st.theme, async (v) => { await saveSetting('theme', v); applyTheme(); })));
 
   // Security

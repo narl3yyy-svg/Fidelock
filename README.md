@@ -167,7 +167,7 @@ fidelock balance
 fidelock receive                       # live wallet address
 fidelock receive --vault               # cold vault address
 fidelock send bc1q… 0.0005             # amounts are in BTC, or max
-fidelock send bc1q… max --fee fast     # fee: fast, normal, slow, or sat/vB
+fidelock send bc1q… max --fee fast     # speed: fast, normal (default) or slow
 fidelock move to-vault 0.01            # live → vault
 fidelock move to-live 0.002 --keyfile /media/usb/fidelock-vault.fidekey
 fidelock history

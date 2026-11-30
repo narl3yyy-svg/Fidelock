@@ -26,7 +26,7 @@ from .store import wallet_path, prefs_path, read_text, atomic_write, set_aside, 
 from .walletfile import parse_wallet_file
 
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
-       "connect-src 'self' https: wss:; manifest-src 'self'; media-src 'self' blob:; base-uri 'none'; "
+       "connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:*; manifest-src 'self'; media-src 'self' blob:; base-uri 'none'; "
        "form-action 'none'; frame-ancestors 'none'")
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json", ".webmanifest": "application/manifest+json"}

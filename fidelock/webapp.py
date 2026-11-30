@@ -18,7 +18,7 @@ import webbrowser
 PORT = int(os.environ.get("FIDELOCK_PORT", "47210"))
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "web"))
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
-       "connect-src 'self' https: wss:; manifest-src 'self'; worker-src 'self'; media-src 'self' blob:; "
+       "connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:*; manifest-src 'self'; worker-src 'self'; media-src 'self' blob:; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json", ".webmanifest": "application/manifest+json"}

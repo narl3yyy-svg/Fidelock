@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.7
+
+* **Dollar values on the home screen.** Your total balance and each account (live wallet
+  and cold vault) now show their value in US dollars, with the current price and where it
+  came from. The price refreshes with your balance.
+* **More dependable price.** If your blockchain server does not offer a price,
+  Fidelock asks Coinbase, then Kraken. The price is for display only: payments are always
+  made in BTC. Turn dollars off under Settings → Display.
+* **Simpler fees.** Choose Fast (about 10 minutes), Normal (about 1 hour) or Slow (about
+  1 day), each with its approximate cost. The fee rate in sat/vB moved to an Advanced
+  option. The exact fee is shown before you send.
+* **Command line:** `fidelock balance` and the payment summary show dollar values too.
+* Activity rows are no longer underlined like links.
+* Fixed: using your own blockchain server on this computer (`http://127.0.0.1:…`) was
+  blocked by the app's security policy.
+
 ## 1.0.6
 
 * **Easier amounts.** The amount box in Send and Move always accepts typing. **Max** now fills

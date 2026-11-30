@@ -204,6 +204,13 @@ def public_keys_refused_and_btc_amounts():
     eq(T.format_btc(2_100_000_000_000_000), "21000000.00000000 BTC")
 
 
+@test
+def usd_formatting():
+    from fidelock.price import format_usd
+    eq(format_usd(4000, 59930), "$2.40"); eq(format_usd(10, 59930), "<$0.01"); eq(format_usd(0, 59930), "$0.00")
+    eq(format_usd(100_000_000, 59930.5), "$59,930.50"); eq(format_usd(-150_000_000, 60000), "-$90,000.00")
+
+
 class FakeChain:
     def __init__(self):
         self.addrs, self.txmap, self.sent = {}, {}, []
