@@ -129,6 +129,8 @@ textarea.input { resize: vertical; min-height: 84px; font-family: var(--mono); f
 .input.mono { font-family: var(--mono); font-size: 13px; }
 .input-row { display: flex; gap: 8px; }
 .input-row .input { flex: 1; min-width: 0; }
+.input-row .btn.on { background: var(--live); border-color: var(--live); color: #fff; }
+.amount-info { min-height: 1.4em; margin-top: 6px; }
 
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 13px 18px; border-radius: 13px; border: 1px solid transparent; font-weight: 600; cursor: pointer; width: 100%; background: var(--text); color: var(--bg); transition: opacity 0.15s, transform 0.05s; }
 .btn:active { transform: translateY(1px); }

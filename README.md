@@ -37,7 +37,7 @@ for as long as browsers and Python do.
 | 🖥 **Everywhere** | A native desktop app and command line for Linux, a Mac app, and the same app in any modern browser for Windows and Android (installable to the home screen and works offline). |
 | 🪶 **Lightweight** | About 170 KB for the whole app. No background service, no blockchain download. It starts in a second. |
 | ₿ **BTC everywhere** | Every amount is shown and entered in BTC, to 8 decimal places. |
-| 🔒 **Private by design** | Nothing is sent anywhere except blockchain lookups to the server you choose (you can run your own). |
+| 🔒 **Private by design** | Nothing is sent anywhere except blockchain lookups (and the BTC price, for dollar values) to the server you choose (you can run your own). |
 
 ## Install
 

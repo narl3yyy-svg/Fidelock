@@ -12,7 +12,7 @@ import {
 } from './core/walletfile.js';
 import { qrSvg } from './core/qr.js';
 
-export const VERSION = '1.0.5';
+export const VERSION = '1.0.6';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -24,6 +24,7 @@ const S = {
   engine: null,
   syncing: false, syncError: null, fees: null,
   pay: null,         // a bitcoin: payment link the app was opened with, waiting for unlock
+  usd: null, usdAt: 0, // BTC price in US dollars (mainnet only), refreshed every 10 minutes
 };
 
 // ---------- payment links ----------
@@ -72,6 +73,68 @@ function parseAmount(text) {
   if (sats > 21e14) throw new Error('That is more bitcoin than exists.');
   return sats;
 }
+const btcText = (sats) => (sats / 1e8).toFixed(8);
+const usdFmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+function fmtUsd(sats) { return S.usd ? usdFmt.format((sats / 1e8) * S.usd) : ''; }
+async function loadPrice() {
+  if (!S.engine || getNetwork(S.file.network).name !== 'mainnet') return;
+  if (S.usd && Date.now() - S.usdAt < 10 * 60 * 1000) return;
+  const p = await S.engine.esplora.usdPrice().catch(() => null);
+  if (p) Object.assign(S, { usd: p, usdAt: Date.now() });
+}
+
+// The amount box used by Send and Move. Type an amount in BTC, or press Max to fill in
+// everything the chosen account can send after the network fee; typing again leaves Max.
+// The dollar value is shown underneath when the price is known.
+function amountField(estimateMax) {
+  let max = false;
+  let seq = 0;
+  const amt = h('input', { class: 'input', inputmode: 'decimal', autocomplete: 'off', spellcheck: 'false', placeholder: '0.001' });
+  const info = h('div', { class: 'small muted amount-info' });
+  const maxBtn = h('button', { type: 'button', class: 'btn secondary small', 'aria-pressed': 'false', onclick: () => setMax() }, 'Max');
+  const showInfo = (msg) => {
+    if (msg) { info.textContent = msg; return; }
+    let sats = 0;
+    try { sats = amt.value.trim() ? parseAmount(amt.value) : 0; } catch { info.textContent = 'Enter the amount in BTC, for example 0.0005.'; return; }
+    const usd = sats ? fmtUsd(sats) : '';
+    info.textContent = max ? `Everything available, after the network fee${usd ? ` · ≈ ${usd}` : ''}` : usd ? `≈ ${usd}` : S.usd ? `1 BTC ≈ ${usdFmt.format(S.usd)}` : '';
+  };
+  const leaveMax = () => {
+    max = false;
+    maxBtn.classList.remove('on');
+    maxBtn.setAttribute('aria-pressed', 'false');
+  };
+  async function setMax() {
+    max = true;
+    maxBtn.classList.add('on');
+    maxBtn.setAttribute('aria-pressed', 'true');
+    const mine = ++seq;
+    showInfo('Working out the maximum…');
+    try {
+      const sats = await estimateMax();
+      if (mine !== seq || !max) return;
+      amt.value = btcText(sats);
+      showInfo();
+    } catch (e) {
+      if (mine !== seq) return;
+      leaveMax();
+      amt.value = '';
+      showInfo(e.message);
+    }
+  }
+  amt.addEventListener('input', () => {
+    if (max) { leaveMax(); seq++; }
+    showInfo();
+  });
+  showInfo();
+  return {
+    el: h('label', { class: 'field' }, h('span', null, 'Amount (BTC)'), h('div', { class: 'input-row' }, amt, maxBtn), info),
+    get: () => (max ? { amount: 0, sendMax: true } : { amount: parseAmount(amt.value), sendMax: false }),
+    set: (sats) => { if (max) leaveMax(); amt.value = btcText(sats); showInfo(); },
+    refresh: () => (max ? setMax() : showInfo()),
+  };
+}
+
 function when(ts) {
   const d = new Date(ts * 1000);
   const diff = (Date.now() - d.getTime()) / 1000;
@@ -561,9 +624,9 @@ function reviewOnchain(sh, plan, back) {
     h('div', { class: 'card' },
       kv('To', dest, plan.to !== 'live' && plan.to !== 'vault'),
       kv('From', plan.from === 'vault' ? 'Cold vault' : 'Live wallet'),
-      kv('Amount', fmtSats(plan.amount)),
-      kv('Network fee', `${fmtSats(plan.fee)} · ${Math.ceil(plan.fee / plan.vsize)} sat/vB`),
-      kv('Total', fmtSats(plan.amount + plan.fee))),
+      kv('Amount', fmtSats(plan.amount) + (S.usd ? ` · ≈ ${fmtUsd(plan.amount)}` : '')),
+      kv('Network fee', `${fmtSats(plan.fee)} · ${Math.ceil(plan.fee / plan.vsize)} sat/vB` + (S.usd ? ` · ≈ ${fmtUsd(plan.fee)}` : '')),
+      kv('Total', fmtSats(plan.amount + plan.fee) + (S.usd ? ` · ≈ ${fmtUsd(plan.amount + plan.fee)}` : ''))),
     pct > 0.1 ? note('warn', `The fee is ${Math.round(pct * 100)}% of the amount. Consider sending a larger amount or a slower fee.`) : null,
     plan.fee / plan.vsize > 150 ? note('warn', `This fee rate (${Math.ceil(plan.fee / plan.vsize)} sat/vB) is unusually high. Go back and pick a lower or custom fee unless you are sure.`) : null,
     plan.to !== 'live' && plan.to !== 'vault' ? note('warn', 'Check the address carefully. Bitcoin payments cannot be reversed.') : null,
@@ -587,16 +650,18 @@ function openSend(prefill = '') {
   let from = 'live';
   const dest = h('textarea', { class: 'input', rows: 2, placeholder: 'Bitcoin address (bc1…, 1… or 3…)', spellcheck: 'false', autocapitalize: 'off' });
   dest.value = prefill;
-  const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: '0.001' });
-  let max = false;
-  const maxBtn = h('button', { type: 'button', class: 'btn secondary small', onclick: () => { max = !max; amt.disabled = max; amt.value = max ? 'All available' : ''; maxBtn.classList.toggle('on', max); } }, 'Max');
-  const amtField = h('label', { class: 'field' }, h('span', null, 'Amount (BTC)'), h('div', { class: 'input-row' }, amt, maxBtn));
-  const fee = feePicker();
+  // The maximum depends on the account and the fee; the address type barely changes it, so an
+  // address of your own stands in until one is entered (Review always uses the real one).
+  const amount = amountField(async () => {
+    const to = isValidAddress(dest.value.trim(), S.live.net) ? dest.value.trim() : from === 'live' ? 'vault' : 'live';
+    return (await S.engine.plan({ from, to, amount: 0, sendMax: true, feeRate: fee.rate() })).amount;
+  });
+  const fee = feePicker(() => amount.refresh());
   const err = h('div');
   const fromSeg = seg([
     { value: 'live', label: 'Live', icon: 'wallet' },
     { value: 'vault', label: 'Cold vault', icon: 'shield' },
-  ], from, (v) => { from = v; });
+  ], from, (v) => { from = v; amount.refresh(); });
   const scanBtn = 'BarcodeDetector' in window ? h('button', { type: 'button', class: 'btn secondary small', onclick: () => scan() }, icon('scan'), 'Scan') : null;
 
   // Accepts a plain address or a bitcoin: payment link (with an optional amount).
@@ -604,7 +669,7 @@ function openSend(prefill = '') {
     const bip = parseBip21(dest.value.trim());
     if (bip) {
       dest.value = bip.address;
-      if (bip.amount && !max) amt.value = fmtSats(bip.amount).replace(/[ ,]|BTC/g, '');
+      if (bip.amount) amount.set(bip.amount);
     }
   };
   dest.addEventListener('change', inspect);
@@ -617,8 +682,7 @@ function openSend(prefill = '') {
     const done = busy(next, 'Preparing…');
     try {
       if (!isValidAddress(v, S.live.net)) throw new Error('This is not a valid Bitcoin address.');
-      const amount = max ? 0 : parseAmount(amt.value);
-      const plan = await S.engine.plan({ from, to: v, amount, sendMax: max, feeRate: fee.rate() });
+      const plan = await S.engine.plan({ from, to: v, ...amount.get(), feeRate: fee.rate() });
       reviewOnchain(sh, plan, () => openSend(dest.value));
     } catch (e) { done(); err.append(note('bad', e.message)); }
   } }, 'Review');
@@ -626,21 +690,20 @@ function openSend(prefill = '') {
   sh.set(prefill && /^bitcoin:/i.test(prefill) ? note('warn', 'Filled in from a payment link. Check the address and amount before you send.') : null,
     h('div', { class: 'field' }, h('span', null, 'From'), fromSeg),
     h('label', { class: 'field' }, h('span', { style: 'display:flex;justify-content:space-between;align-items:center' }, 'To', scanBtn), dest),
-    amtField, fee.el,
+    amount.el, fee.el,
     h('p', { class: 'small muted' }, `Live ${fmtSats(S.engine.live.total)} · Vault ${fmtSats(S.engine.vault.total)}`),
     err, next);
   if (prefill) inspect();
+  loadPrice().then(() => amount.refresh());
 }
 
 // ---------- move ----------
 function openMove() {
   const sh = sheet('Move between live and cold');
-  const unit = settings().unit;
   let dir = 'to-vault';
-  const amt = h('input', { class: 'input', inputmode: 'decimal', placeholder: unit === 'btc' ? '0.01' : '1000000' });
-  let max = false;
-  const maxBtn = h('button', { type: 'button', class: 'btn secondary small', onclick: () => { max = !max; amt.disabled = max; amt.value = max ? 'All available' : ''; } }, 'Max');
-  const fee = feePicker();
+  const accounts = () => (dir === 'to-vault' ? { from: 'live', to: 'vault' } : { from: 'vault', to: 'live' });
+  const amount = amountField(async () => (await S.engine.plan({ ...accounts(), amount: 0, sendMax: true, feeRate: fee.rate() })).amount);
+  const fee = feePicker(() => amount.refresh());
   const err = h('div');
   const explain = h('div');
   const upd = () => explain.replaceChildren(dir === 'to-vault'
@@ -650,15 +713,15 @@ function openMove() {
     err.replaceChildren();
     const done = busy(next, 'Preparing…');
     try {
-      const amount = max ? 0 : parseAmount(amt.value, unit);
-      const plan = await S.engine.plan({ from: dir === 'to-vault' ? 'live' : 'vault', to: dir === 'to-vault' ? 'vault' : 'live', amount, sendMax: max, feeRate: fee.rate() });
+      const plan = await S.engine.plan({ ...accounts(), ...amount.get(), feeRate: fee.rate() });
       reviewOnchain(sh, plan, () => openMove());
     } catch (e) { done(); err.append(note('bad', e.message)); }
   } }, 'Review');
-  sh.set(seg([{ value: 'to-vault', label: 'Live → Vault', icon: 'shield' }, { value: 'to-live', label: 'Vault → Live', icon: 'wallet' }], dir, (v) => { dir = v; upd(); }),
-    explain, h('label', { class: 'field' }, h('span', null, 'Amount (BTC)'), h('div', { class: 'input-row' }, amt, maxBtn)),
+  sh.set(seg([{ value: 'to-vault', label: 'Live → Vault', icon: 'shield' }, { value: 'to-live', label: 'Vault → Live', icon: 'wallet' }], dir, (v) => { dir = v; upd(); amount.refresh(); }),
+    explain, amount.el,
     fee.el, err, next);
   upd();
+  loadPrice().then(() => amount.refresh());
 }
 
 // ---------- QR scanning ----------

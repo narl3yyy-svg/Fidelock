@@ -87,6 +87,22 @@ export class Esplora {
     return h;
   }
 
+  // The bitcoin price in US dollars, for showing what an amount is worth. Asked from the same
+  // blockchain servers (mempool.space publishes it at /v1/prices); servers that do not offer
+  // it are skipped, and without one the app simply shows no dollar amounts. Nothing about the
+  // wallet is sent: it is the same request for everyone.
+  async usdPrice() {
+    for (const base of this.servers) {
+      try {
+        const res = await this._fetchOne(base, '/v1/prices', {});
+        if (!res.ok) continue;
+        const usd = Number((await res.json()).USD);
+        if (Number.isFinite(usd) && usd > 0) return usd;
+      } catch { /* try the next server */ }
+    }
+    return null;
+  }
+
   async feeRates() {
     const est = await this.getJSON('/fee-estimates');
     // Estimates are advice from a server that could be wrong; keep them in a sane range.

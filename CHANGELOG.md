@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.6
+
+* **Easier amounts.** The amount box in Send and Move always accepts typing. **Max** now fills
+  in the actual maximum you can send after the network fee (and updates it when you change
+  the fee or account); typing a different amount simply replaces it.
+* **Dollar values.** While you type an amount, Fidelock shows what it is worth in US
+  dollars, and the review screen shows the amount, fee and total in dollars too. The price
+  comes from the blockchain server you already use (mempool.space publishes it); with a
+  server that does not, no dollar values are shown. Amounts are still entered in BTC.
+
 ## 1.0.5
 
 * **Payment links.** The web app can be opened with a payment request after the `#` in its
