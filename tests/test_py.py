@@ -7,6 +7,7 @@ Checks every primitive against official test vectors and OpenSSL (through the
 
 import base64
 import json
+import math
 import os
 import subprocess
 import sys
@@ -156,19 +157,20 @@ def bip143_vector():
 def coin_selection_and_signing():
     import random
     for trial in range(15):
+        rate = [0.1, 0.5, 1.3, 2.7][trial % 4] if trial % 3 == 0 else 1 + trial
         keys = [os.urandom(32) for _ in range(1 + trial % 4)]
         utxos = [{"txid": os.urandom(32).hex(), "vout": i, "value": random.randint(1000, 400000), "confirmed": True,
                   "pubkey": S.get_public_key(k), "path": (0, i)} for i, k in enumerate(keys)]
         total = sum(u["value"] for u in utxos)
         rec = {"script": E.p2wpkh_script(S.get_public_key(os.urandom(32))), "type": "p2wpkh", "value": max(294, int(total * random.random() * 0.9))}
         try:
-            b = T.build_transaction(utxos, rec, 1 + trial, E.p2wpkh_script(S.get_public_key(os.urandom(32))), trial % 5 == 0)
+            b = T.build_transaction(utxos, rec, rate, E.p2wpkh_script(S.get_public_key(os.urandom(32))), trial % 5 == 0)
         except ValueError:
             continue
         signed = T.sign_transaction(b["tx"], lambda i: keys[i["path"][1]])
         assert signed["vsize"] <= b["vsize"]
         eq(sum(i["value"] for i in b["tx"]["inputs"]) - sum(o["value"] for o in b["tx"]["outputs"]), b["fee"])
-        assert b["fee"] >= signed["vsize"] * (1 + trial)
+        assert b["fee"] >= math.ceil(signed["vsize"] * rate - 1e-9)
 
 
 WALLET = {}
@@ -209,6 +211,21 @@ def usd_formatting():
     from fidelock.price import format_usd
     eq(format_usd(4000, 59930), "$2.40"); eq(format_usd(10, 59930), "<$0.01"); eq(format_usd(0, 59930), "$0.00")
     eq(format_usd(100_000_000, 59930.5), "$59,930.50"); eq(format_usd(-150_000_000, 60000), "-$90,000.00")
+
+
+@test
+def fee_rates_follow_mempool():
+    from fidelock import esplora as ES
+    eq(ES.round_fee_rate(0.05), 0.1); eq(ES.round_fee_rate(0.5), 0.5); eq(ES.round_fee_rate(1.04), 1); eq(ES.round_fee_rate(0.125), 0.1); eq(ES.round_fee_rate(0.16), 0.2); eq(ES.round_fee_rate(5000), 1000)
+
+    def fake(rec, est):
+        e = ES.Esplora(["http://x"])
+        e._fetch_one = lambda base, path, data=None: (200, json.dumps(rec).encode()) if rec else (404, b"")
+        e.get_json = lambda path: est
+        return e
+    eq(fake({"fastestFee": 1, "halfHourFee": 0.5, "hourFee": 0.125, "minimumFee": 0.1}, None).fee_rates(), {"fast": 1, "normal": 0.5, "slow": 0.1})
+    eq(fake({"fastestFee": 2, "halfHourFee": 3, "hourFee": 4}, None).fee_rates(), {"fast": 2, "normal": 2, "slow": 2})
+    eq(fake(None, {"1": 8.4, "3": 4.02, "6": 0.7}).fee_rates(), {"fast": 8.4, "normal": 4, "slow": 0.7})
 
 
 class FakeChain:

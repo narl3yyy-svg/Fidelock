@@ -12,6 +12,12 @@ TIMEOUT = 6
 USER_AGENT = "Fidelock"
 
 
+
+def round_fee_rate(v):
+    """Rounds a fee rate to 0.1 sat/vB, as mempool.space shows it, between 0.1 and 1000."""
+    return min(1000.0, max(0.1, math.floor(v * 10 + 0.5) / 10))
+
+
 class Esplora:
     def __init__(self, servers):
         self.servers = [s.rstrip("/") for s in servers]
@@ -84,19 +90,38 @@ class Esplora:
         return h
 
     def fee_rates(self):
+        """Fee rates in sat/vB for fast (~10 min), normal (~30 min) and slow (~1 hour).
+        mempool.space servers publish their own recommendation (what its website shows as
+        High, Medium and Low priority); other servers give block-target estimates."""
+        def clean(v):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 and math.isfinite(v):
+                return round_fee_rate(v)
+            return None
+
+        def order(fast, normal, slow):
+            normal = min(fast, normal or fast)
+            return {"fast": fast, "normal": normal, "slow": min(normal, slow or normal)}
+
+        for path in ("/v1/fees/precise", "/v1/fees/recommended"):
+            try:
+                # One quick try on the current server: other servers do not have these paths.
+                status, body = self._fetch_one(self.servers[self.active], path)
+                if status == 200:
+                    r = json.loads(body)
+                    fast = clean(r.get("fastestFee"))
+                    if fast:
+                        return order(fast, clean(r.get("halfHourFee")), max(clean(r.get("minimumFee")) or 0.1, clean(r.get("hourFee")) or 0))
+            except Exception:
+                pass
         est = self.get_json("/fee-estimates")
 
         def pick(*targets):
             for t in targets:
-                v = est.get(t)
-                if isinstance(v, (int, float)) and v > 0 and math.isfinite(v):
-                    return min(1000, max(1, math.ceil(v)))
+                v = clean(est.get(t))
+                if v:
+                    return v
             return None
-        fast = pick("1", "2", "3") or 10
-        normal = min(fast, pick("6", "4", "3") or fast)
-        slow = min(normal, pick("144", "72", "25", "12") or normal)
-        return {"fast": fast, "normal": normal, "slow": slow}
-
+        return order(pick("1", "2") or 10, pick("3", "4", "2"), pick("6", "5", "4"))
     def broadcast(self, hex_tx, expected_txid):
         errors, ok = [], False
         for base in self.servers:

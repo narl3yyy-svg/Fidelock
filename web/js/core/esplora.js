@@ -3,6 +3,9 @@
 
 const TIMEOUT_MS = 12000;
 
+// Rounds a fee rate to 0.1 sat/vB, as mempool.space shows it, between 0.1 and 1000.
+export const roundFeeRate = (v) => Math.min(1000, Math.max(0.1, Math.round(v * 10) / 10));
+
 export class Esplora {
   constructor(servers) {
     this.servers = servers.map((s) => s.replace(/\/+$/, ''));
@@ -103,17 +106,27 @@ export class Esplora {
     return null;
   }
 
+  // Fee rates in sat/vB for Fast (~10 min), Normal (~30 min) and Slow (~1 hour).
+  // mempool.space servers publish their own recommendation, the same numbers its
+  // website shows as High, Medium and Low priority; other servers give block-target
+  // estimates. Rates can be below 1 (the network's minimum is 0.1 sat/vB).
   async feeRates() {
-    const est = await this.getJSON('/fee-estimates');
     // Estimates are advice from a server that could be wrong; keep them in a sane range.
-    const pick = (...targets) => {
-      for (const t of targets) if (typeof est[t] === 'number' && est[t] > 0 && Number.isFinite(est[t])) return Math.min(1000, Math.max(1, Math.ceil(est[t])));
-      return null;
+    const clean = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? roundFeeRate(v) : null);
+    const order = (fast, normal, slow) => {
+      normal = Math.min(fast, normal || fast);
+      return { fast, normal, slow: Math.min(normal, slow || normal) };
     };
-    const fast = pick('1', '2', '3') || 10;
-    const normal = Math.min(fast, pick('6', '4', '3') || fast);
-    const slow = Math.min(normal, pick('144', '72', '25', '12') || normal);
-    return { fast, normal, slow };
+    for (const path of ['/v1/fees/precise', '/v1/fees/recommended']) {
+      try {
+        const r = await this.getJSON(path);
+        const fast = clean(r.fastestFee), min = clean(r.minimumFee) || 0.1;
+        if (fast) return order(fast, clean(r.halfHourFee), Math.max(min, clean(r.hourFee) || 0));
+      } catch { /* not a mempool.space server: use the estimates below */ }
+    }
+    const est = await this.getJSON('/fee-estimates');
+    const pick = (...targets) => { for (const t of targets) { const v = clean(est[t]); if (v) return v; } return null; };
+    return order(pick('1', '2') || 10, pick('3', '4', '2'), pick('6', '5', '4'));
   }
 
   // Broadcasts to every server we know, so one censoring or broken server cannot

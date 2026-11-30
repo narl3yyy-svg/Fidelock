@@ -8,7 +8,7 @@ from .secp256k1 import ecdsa_sign, ecdsa_verify, signature_to_der, get_public_ke
 from .encoding import p2wpkh_script
 
 SEQUENCE_RBF = 0xFFFFFFFD
-MIN_FEE_RATE = 1
+MIN_FEE_RATE = 0.1  # sat/vB, the network's minimum relay rate
 MAX_FEE_RATE = 1000
 CHANGE_DUST = 546
 _DUST = {"p2pkh": 546, "p2sh": 540, "p2wpkh": 294, "p2wsh": 330, "p2tr": 330, "witness": 330}

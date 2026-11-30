@@ -119,6 +119,8 @@ await test('BIP143 sighash and signature', () => {
   eq(hx(h), v.sighash);
   eq(hx(S.signatureToDER(S.ecdsaSign(h, bx(v.priv)))), v.der);
 });
+// Whole and fractional rates, down to the 0.1 sat/vB network minimum.
+const rateFor = (trial) => (trial % 3 === 0 ? [0.1, 0.5, 1.3, 2.7][trial % 4] : 1 + (trial % 30));
 await test('coin selection and signing', () => {
   for (let trial = 0; trial < 40; trial++) {
     const keys = [...Array(1 + (trial % 6))].map(() => randomBytes(32));
@@ -127,12 +129,12 @@ await test('coin selection and signing', () => {
     const recipient = { script: N.p2wpkhScript(S.getPublicKey(randomBytes(32))), type: 'p2wpkh', value: Math.max(294, Math.floor(total * Math.random() * 0.9)) };
     const sendMax = trial % 5 === 0;
     let built;
-    try { built = T.buildTransaction({ utxos, recipient, feeRate: 1 + (trial % 30), changeScript: N.p2wpkhScript(S.getPublicKey(randomBytes(32))), sendMax }); } catch (e) { ok(/Not enough|too small/.test(e.message), e.message); continue; }
+    try { built = T.buildTransaction({ utxos, recipient, feeRate: rateFor(trial), changeScript: N.p2wpkhScript(S.getPublicKey(randomBytes(32))), sendMax }); } catch (e) { ok(/Not enough|too small/.test(e.message), e.message); continue; }
     const signed = T.signTransaction(built.tx, (inp) => keys[inp.path[1]].slice());
     const inT = built.tx.inputs.reduce((s, i) => s + i.value, 0), outT = built.tx.outputs.reduce((s, o) => s + o.value, 0);
     eq(inT - outT, built.fee, 'fee balance');
     ok(signed.vsize <= built.vsize, 'estimate is an upper bound');
-    ok(built.fee >= Math.ceil(signed.vsize * (1 + (trial % 30))), 'fee rate met');
+    ok(built.fee >= Math.ceil(signed.vsize * rateFor(trial) - 1e-9), 'fee rate met');
     if (!sendMax) eq(built.tx.outputs[0].value, recipient.value, 'amount');
     for (const o of built.tx.outputs) ok(o.value >= 294, 'no dust outputs');
   }
@@ -141,6 +143,19 @@ await test('USD formatting', () => {
   eq(PR.formatUsd(4000, 59930), '$2.40'); eq(PR.formatUsd(10, 59930), '<$0.01'); eq(PR.formatUsd(0, 59930), '$0.00');
   eq(PR.formatUsd(100000000, 59930.5), '$59,930.50'); eq(PR.formatUsd(-150000000, 60000), '-$90,000.00');
   ok(PR.saneUsd(60000) && !PR.saneUsd(0) && !PR.saneUsd(NaN) && !PR.saneUsd(1e9));
+});
+await test('fee rates follow mempool.space', async () => {
+  const ES = await core('esplora.js');
+  eq(ES.roundFeeRate(0.05), 0.1); eq(ES.roundFeeRate(0.1), 0.1); eq(ES.roundFeeRate(0.5), 0.5); eq(ES.roundFeeRate(1.04), 1); eq(ES.roundFeeRate(0.125), 0.1); eq(ES.roundFeeRate(0.16), 0.2);
+  eq(ES.roundFeeRate(3), 3); eq(ES.roundFeeRate(5000), 1000);
+  const fake = (answers) => { const e = new ES.Esplora(['http://x']); e.getJSON = async (p) => { if (!(p in answers)) throw new Error('404'); return answers[p]; }; return e; };
+  let r = await fake({ '/v1/fees/precise': { fastestFee: 1, halfHourFee: 0.5, hourFee: 0.125, economyFee: 0.125, minimumFee: 0.1 } }).feeRates();
+  eq(JSON.stringify(r), JSON.stringify({ fast: 1, normal: 0.5, slow: 0.1 }));
+  r = await fake({ '/v1/fees/recommended': { fastestFee: 2, halfHourFee: 3, hourFee: 4 } }).feeRates();
+  eq(JSON.stringify(r), JSON.stringify({ fast: 2, normal: 2, slow: 2 }), 'never slower costs more');
+  r = await fake({ '/fee-estimates': { 1: 8.4, 3: 4.02, 6: 0.7 } }).feeRates();
+  eq(JSON.stringify(r), JSON.stringify({ fast: 8.4, normal: 4, slow: 0.7 }), 'block-target fallback');
+  await throws(() => T.buildTransaction({ utxos: [], recipient: { script: new Uint8Array(22), value: 1000 }, feeRate: 0.05, changeScript: new Uint8Array(22) }), /between 0.1/);
 });
 await test('QR code structure', () => {
   const caps = { 1: 14, 2: 26, 5: 84, 10: 213, 15: 412, 20: 666, 25: 997, 40: 2331 };

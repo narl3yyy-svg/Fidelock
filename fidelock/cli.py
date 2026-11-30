@@ -121,8 +121,20 @@ class Ctx:
 
     def fee_rate(self, eng):
         f = self.args.fee
-        if f and f.isdigit():
-            return int(f)
+        if f and f not in ("fast", "normal", "slow"):
+            try:
+                rate = float(f)
+            except ValueError:
+                raise Fail("--fee must be fast, normal, slow or a fee rate such as 0.5.")
+            if not (0.1 <= rate <= 1000) or round(rate, 1) != rate:
+                raise Fail("Use a fee rate from 0.1 to 1000 with at most one decimal (0.1 is the lowest the network accepts), or fast, normal or slow.")
+            try:
+                fast = eng.esplora.fee_rates()["fast"]
+                if rate > fast * 2 and rate > fast + 2:
+                    print(orange(f"  {rate:g} is more than fast needs right now ({fast:g}): you would pay extra without it arriving sooner."), file=sys.stderr)
+            except Exception:
+                pass
+            return rate
         rates = eng.esplora.fee_rates()
         return rates.get(f or "normal") or rates["normal"]
 
@@ -365,13 +377,13 @@ def build_parser():
     s.add_argument("destination", help="Bitcoin address")
     s.add_argument("amount", nargs="?", help="amount in BTC, for example 0.0005, or max")
     s.add_argument("--from", dest="source", default="live", choices=["live", "vault"])
-    s.add_argument("--fee", help="fast (about 10 min), normal (about 1 hour, default) or slow (about 1 day); advanced: a fee rate in sat/vB")
+    s.add_argument("--fee", help="fast (about 10 min), normal (about 30 min, default) or slow (about 1 hour), the same as mempool.space's high, medium and low priority; advanced: a fee rate in sat/vB such as 0.5")
     s.add_argument("--keyfile", help="vault key file (when sending from the vault)")
     s.set_defaults(fn=cmd_send)
     s = sub.add_parser("move", help="move between the live wallet and the cold vault")
     s.add_argument("direction", choices=["to-vault", "to-live"])
     s.add_argument("amount", help="amount in BTC, for example 0.0005, or max")
-    s.add_argument("--fee", help="fast (about 10 min), normal (about 1 hour, default) or slow (about 1 day); advanced: a fee rate in sat/vB")
+    s.add_argument("--fee", help="fast (about 10 min), normal (about 30 min, default) or slow (about 1 hour), the same as mempool.space's high, medium and low priority; advanced: a fee rate in sat/vB such as 0.5")
     s.add_argument("--keyfile", help="vault key file (for to-live)")
     s.set_defaults(fn=cmd_move)
     s = sub.add_parser("history", help="recent activity")

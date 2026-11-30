@@ -14,7 +14,7 @@ import { qrSvg } from './core/qr.js';
 import { estimateVsize } from './core/tx.js';
 import { fetchUsdPrice, formatUsd, saneUsd } from './core/price.js';
 
-export const VERSION = '1.0.7';
+export const VERSION = '1.0.8';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -574,31 +574,79 @@ function openReceive(which = 'live') {
 // for a typical payment; the exact fee is shown on the review screen before sending.
 const TYPICAL_VSIZE = estimateVsize(1, [new Uint8Array(22), new Uint8Array(22)]);
 function feePicker(onChange) {
-  const f = S.fees || { fast: 10, normal: 5, slow: 2 };
+  let live = !!S.fees;
+  let f = S.fees || { fast: 10, normal: 5, slow: 2 };
   let pick = 'normal';
   const cost = (rate) => {
     const sats = Math.ceil(rate * TYPICAL_VSIZE);
-    return fmtUsd(sats) ? `about ${fmtUsd(sats)}` : `about ${fmtSats(sats)}`;
+    const usd = fmtUsd(sats);
+    return usd ? (usd.startsWith('<') ? 'under $0.01' : `about ${usd}`) : `about ${fmtSats(sats)}`;
   };
-  const custom = h('input', { class: 'input', inputmode: 'numeric', placeholder: 'for example 3' });
+  const custom = h('input', { class: 'input', inputmode: 'decimal' });
+  // A typed rate: 0.1 to 1000, at most one decimal place. Returns null when it is not one.
+  const typedRate = () => {
+    const t = custom.value.trim().replace(',', '.');
+    if (!/^\d+(\.\d)?$/.test(t)) return null;
+    const v = Number(t);
+    return v >= 0.1 && v <= 1000 ? v : null;
+  };
+  const feedback = h('p', { class: 'small muted' });
   const wrap = h('div', { class: 'chips' });
-  const render = () => wrap.replaceChildren(...[['fast', 'Fast', 'about 10 minutes'], ['normal', 'Normal', 'about 1 hour'], ['slow', 'Slow', 'about 1 day']].map(([k, label, eta]) =>
-    h('button', { type: 'button', class: 'chip' + (k === pick ? ' on' : ''), onclick: () => { pick = k; custom.value = ''; render(); onChange && onChange(); } },
+  const render = () => wrap.replaceChildren(...[['fast', 'Fast', 'about 10 minutes'], ['normal', 'Normal', 'about 30 minutes'], ['slow', 'Slow', 'about 1 hour']].map(([k, label, eta]) =>
+    h('button', { type: 'button', class: 'chip' + (k === pick ? ' on' : ''), onclick: () => { pick = k; custom.value = ''; showFeedback(); render(); onChange && onChange(); } },
       h('b', null, label), h('small', null, eta), h('small', null, cost(f[k])))));
-  custom.addEventListener('input', () => { pick = custom.value.trim() ? 'custom' : 'normal'; render(); onChange && onChange(); });
+  // Says what a typed rate means: its rough cost and wait, and whether it is too low or more than needed.
+  const showFeedback = () => {
+    const t = custom.value.trim();
+    feedback.className = 'small muted';
+    if (!t) { feedback.textContent = ''; return; }
+    const v = typedRate();
+    if (v === null) {
+      feedback.className = 'small warn-text';
+      feedback.textContent = 'Enter a number from 0.1 to 1000, with at most one decimal (for example 0.5). 0.1 is the lowest rate the network accepts.';
+      return;
+    }
+    let eta;
+    if (!live) eta = 'current wait times could not be loaded';
+    else if (v >= f.fast) eta = 'about 10 minutes';
+    else if (v >= f.normal) eta = 'about 30 minutes';
+    else if (v >= f.slow) eta = 'about 1 hour';
+    else eta = 'slower than Slow: it may take hours or days';
+    feedback.textContent = `${cost(v)[0].toUpperCase()}${cost(v).slice(1)} for a typical payment, ${eta}.`;
+    if (live && v > f.fast * 2 && v > f.fast + 2) {
+      feedback.className = 'small warn-text';
+      feedback.textContent += ` That is more than Fast needs (${f.fast}), so you would pay extra without it arriving sooner.`;
+    }
+  };
+  custom.addEventListener('input', () => { pick = custom.value.trim() ? 'custom' : 'normal'; showFeedback(); render(); onChange && onChange(); });
   render();
+  const guide = h('p', { class: 'muted' });
+  const showRates = () => {
+    custom.placeholder = live ? `Right now: Fast ${f.fast} · Normal ${f.normal} · Slow ${f.slow}` : 'A number, 0.1 or more';
+    guide.textContent = live
+      ? `A good rate is one of the numbers in the box below: those are what the network needs right now (Fast ${f.fast}, Normal ${f.normal}, Slow ${f.slow}), the same as mempool.space's High, Medium and Low priority. 0.1 is the lowest the network accepts, and more than Fast does not arrive any sooner.`
+      : 'Loading current rates… Until they arrive, Fast, Normal and Slow are rough guesses. 0.1 is the lowest rate the network accepts.';
+  };
+  showRates();
+  // The Send screen can open before the rates have loaded: fetch them and update in place.
+  if (!live && S.engine) S.engine.esplora.feeRates().then((rates) => {
+    S.fees = f = rates; live = true;
+    showRates(); showFeedback(); render(); onChange && onChange();
+  }).catch(() => { guide.textContent = 'Current rates could not be loaded, so Fast, Normal and Slow are rough guesses. 0.1 is the lowest rate the network accepts. mempool.space shows today\'s rates.'; });
   const advanced = h('details', { class: 'small' }, h('summary', { class: 'muted' }, 'Advanced: set the fee rate yourself'),
     h('div', { class: 'stack', style: 'margin-top:8px' },
-      h('p', { class: 'muted' }, 'The fee rate is how many satoshis (0.00000001 BTC) you pay for each unit of the payment\'s size, called sat/vB. Most people never need this.'),
-      h('label', { class: 'field' }, h('span', null, 'Fee rate (sat/vB)'), custom)));
+      h('p', { class: 'muted' }, 'Most people never need this: Fast, Normal and Slow already pick the right rate for you. The fee rate is how many satoshis (0.00000001 BTC) you pay per unit of the payment\'s size (sat/vB).'),
+      guide,
+      h('label', { class: 'field' }, h('span', null, 'Fee rate (sat/vB)'), custom),
+      feedback));
   return {
     el: h('div', { class: 'field' }, h('span', null, 'Speed'), wrap,
       h('p', { class: 'small muted', style: 'margin-top:8px' }, 'A higher fee gets your payment confirmed sooner. You see the exact fee before you send.'),
       advanced),
     rate: () => {
       if (pick !== 'custom') return f[pick];
-      const v = Number(custom.value.trim());
-      if (!Number.isInteger(v) || v < 1 || v > 1000) throw new Error('Enter a fee rate between 1 and 1000, or pick Fast, Normal or Slow.');
+      const v = typedRate();
+      if (v === null) throw new Error('Enter a fee rate from 0.1 to 1000, or pick Fast, Normal or Slow.');
       return v;
     },
   };

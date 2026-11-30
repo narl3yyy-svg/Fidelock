@@ -7,7 +7,7 @@ import { ecdsaSign, ecdsaVerify, signatureToDER, getPublicKey } from './secp256k
 import { p2wpkhScript } from './networks.js';
 
 export const SEQUENCE_RBF = 0xfffffffd;
-export const MIN_FEE_RATE = 1;      // sat/vB
+export const MIN_FEE_RATE = 0.1;    // sat/vB, the network's minimum relay rate
 export const MAX_FEE_RATE = 1000;   // sat/vB, protects against typos
 export const CHANGE_DUST = 546;     // below this, change is added to the fee
 const DUST = { p2pkh: 546, p2sh: 540, p2wpkh: 294, p2wsh: 330, p2tr: 330, witness: 330 };

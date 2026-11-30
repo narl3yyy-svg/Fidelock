@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.8
+
+* **Fees match mempool.space.** Fast, Normal and Slow now use mempool.space's own
+  recommendation, the same High, Medium and Low priority numbers its website shows,
+  including rates below 1 sat/vB (the network's minimum is now 0.1). Normal is about
+  30 minutes and Slow about 1 hour. Other servers fall back to their fee estimates.
+* **Clearer custom fee rate.** Under Speed → Advanced, the box shows the rates the network
+  needs right now instead of a made-up example. As you type a rate (decimals such as 0.5
+  work), Fidelock shows its approximate cost in dollars and how long it should take, and
+  warns if it is below 0.1 or more than Fast needs. If you open Send before the rates
+  have loaded, they fill in by themselves.
+* **Command line:** `--fee` takes decimal rates such as `0.5`, checks the range, and warns
+  when a rate is far more than fast needs.
+
 ## 1.0.7
 
 * **Dollar values on the home screen.** Your total balance and each account (live wallet
