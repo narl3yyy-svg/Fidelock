@@ -12,7 +12,7 @@ import {
 } from './core/walletfile.js';
 import { qrSvg } from './core/qr.js';
 
-export const VERSION = '1.0.4';
+export const VERSION = '1.0.5';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -23,7 +23,33 @@ const S = {
   live: null,        // unlocked live section { net, liveSeed, vaultPub, liveKey }
   engine: null,
   syncing: false, syncError: null, fees: null,
+  pay: null,         // a bitcoin: payment link the app was opened with, waiting for unlock
 };
+
+// ---------- payment links ----------
+// Fidelock can be opened with a payment request in the address, after the "#" so it never
+// reaches any server: https://…/#bitcoin:bc1q…?amount=0.001 (also how the installed app
+// receives bitcoin: links). It opens Send with the details filled in, once the wallet is
+// unlocked; nothing is sent without the usual review and confirmation.
+function takePaymentLink() {
+  let text = '';
+  try { text = decodeURIComponent(location.hash.slice(1)); } catch { return false; }
+  if (!/^bitcoin:/i.test(text) || !parseBip21(text)) return false;
+  S.pay = text;
+  history.replaceState(null, '', location.pathname + location.search);
+  return true;
+}
+function openPendingPayment() {
+  if (!S.pay || !S.engine) return;
+  const text = S.pay;
+  S.pay = null;
+  openSend(text);
+}
+window.addEventListener('hashchange', () => {
+  if (!takePaymentLink()) return;
+  if (S.engine) openPendingPayment();
+  else route();
+});
 
 const DEFAULT_SETTINGS = { theme: 'system', lockMinutes: 10, servers: null };
 // Amounts are always shown and entered in BTC.
@@ -335,6 +361,7 @@ function renderUnlock() {
   screen(
     h('div', { class: 'hero' }, logo(72), h('h1', null, 'Welcome back'),
       h('p', null, net.name === 'mainnet' ? 'Enter your wallet password.' : `${net.label} wallet. Enter your password.`)),
+    S.pay ? note('', h('b', null, 'Payment request. '), 'Unlock your wallet to review it. Nothing is sent until you confirm.') : null,
     h('div', { class: 'card stack' }, pw.el, err, go),
     h('div', { class: 'center' }, h('button', { class: 'btn link', onclick: () => renderImport(true) }, 'Open a different wallet file')),
     footer());
@@ -351,6 +378,7 @@ function startSession() {
   armLock();
   renderHome();
   refresh();
+  openPendingPayment();
 }
 
 async function refresh(full = true) {
@@ -595,7 +623,8 @@ function openSend(prefill = '') {
     } catch (e) { done(); err.append(note('bad', e.message)); }
   } }, 'Review');
 
-  sh.set(h('div', { class: 'field' }, h('span', null, 'From'), fromSeg),
+  sh.set(prefill && /^bitcoin:/i.test(prefill) ? note('warn', 'Filled in from a payment link. Check the address and amount before you send.') : null,
+    h('div', { class: 'field' }, h('span', null, 'From'), fromSeg),
     h('label', { class: 'field' }, h('span', { style: 'display:flex;justify-content:space-between;align-items:center' }, 'To', scanBtn), dest),
     amtField, fee.el,
     h('p', { class: 'small muted' }, `Live ${fmtSats(S.engine.live.total)} · Vault ${fmtSats(S.engine.vault.total)}`),
@@ -737,6 +766,7 @@ if ('serviceWorker' in navigator && store.kind === 'browser' && location.protoco
 }
 window.addEventListener('beforeunload', () => { if (S.live) lock(); });
 (async () => {
+  takePaymentLink();
   try { await loadPrefs(); await route(); } catch (e) {
     app.replaceChildren(note('bad', 'Fidelock could not start: ' + e.message));
   }

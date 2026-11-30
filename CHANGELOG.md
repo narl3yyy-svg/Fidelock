@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.5
+
+* **Payment links.** The web app can be opened with a payment request after the `#` in its
+  address, for example `…/#bitcoin:bc1q…?amount=0.001`. After you unlock, Send opens with
+  the address (and amount) filled in, marked as coming from a link, and nothing is sent
+  until you review and confirm it. The part after `#` stays in your browser and never
+  reaches a server.
+* **Opens bitcoin: links.** When the web app is installed (Chrome or Edge), it can be chosen
+  to open `bitcoin:` payment links from other sites.
+
 ## 1.0.4
 
 * **Lightning removed.** Fidelock is now on-chain Bitcoin only: a live wallet and a cold
