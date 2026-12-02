@@ -239,6 +239,7 @@ class FakeChain:
         e = self.addrs.setdefault(address, {"utxos": [], "txids": []})
         e["utxos"].append({"txid": txid, "vout": 0, "value": value, "status": {"confirmed": confirmed}})
         e["txids"].append(txid)
+        return txid
 
     def address(self, a):
         e = self.addrs.get(a, {"utxos": [], "txids": []})
@@ -263,6 +264,31 @@ class FakeChain:
     def map(self, fn, items):
         return [fn(i) for i in items]
 
+    def pend(self, signed, plan, hrp="tb"):
+        """Puts one of our signed payments in the fake mempool; a replacement removes the old one."""
+        def addr_of(script):
+            return E.encode_segwit(hrp, 0, script[2:])
+        if plan.get("replaces"):
+            self.txmap.pop(plan["replaces"], None)
+            for e in self.addrs.values():
+                e["txids"] = [t for t in e["txids"] if t != plan["replaces"]]
+                e["utxos"] = [u for u in e["utxos"] if u["txid"] != plan["replaces"]]
+        for i in plan["tx"]["inputs"]:
+            e = self.addrs.setdefault(addr_of(E.p2wpkh_script(i["pubkey"])), {"utxos": [], "txids": []})
+            e["utxos"] = [u for u in e["utxos"] if not (u["txid"] == i["txid"] and u["vout"] == i["vout"])]
+        tx = {"txid": signed["txid"], "fee": plan["fee"], "weight": signed["vsize"] * 4, "status": {"confirmed": False},
+              "vin": [{"txid": i["txid"], "vout": i["vout"], "sequence": i["sequence"],
+                       "prevout": {"scriptpubkey_address": addr_of(E.p2wpkh_script(i["pubkey"])), "value": i["value"]}} for i in plan["tx"]["inputs"]],
+              "vout": [{"scriptpubkey": o["script"].hex(), "scriptpubkey_address": addr_of(o["script"]), "value": o["value"]} for o in plan["tx"]["outputs"]]}
+        self.txmap[tx["txid"]] = tx
+        for a in {v["prevout"]["scriptpubkey_address"] for v in tx["vin"]} | {v["scriptpubkey_address"] for v in tx["vout"]}:
+            e = self.addrs.setdefault(a, {"utxos": [], "txids": []})
+            if tx["txid"] not in e["txids"]:
+                e["txids"].append(tx["txid"])
+        for n, o in enumerate(tx["vout"]):
+            self.addrs[o["scriptpubkey_address"]]["utxos"].append({"txid": tx["txid"], "vout": n, "value": o["value"], "status": {"confirmed": False}})
+        return tx["txid"]
+
 
 @test
 def engine_flow():
@@ -286,6 +312,79 @@ def engine_flow():
     p3 = eng.plan("live", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 0, 2, send_max=True)
     eq(p3["amount"] + p3["fee"], 157000)
     raises(lambda: eng.plan("live", "vault", 10_000_000, 2), "Not enough")
+
+
+@test
+def replacement_fee_rules():
+    def coin(v, confirmed=True):
+        return {"txid": os.urandom(32).hex(), "vout": 0, "value": v, "confirmed": confirmed, "pubkey": S.get_public_key(os.urandom(32)), "path": (0, 0)}
+    ext = {"script": E.p2wpkh_script(S.get_public_key(os.urandom(32))), "value": 50000, "mine": None}
+    ch = E.p2wpkh_script(S.get_public_key(os.urandom(32)))
+    ins = [coin(60000)]
+    raises(lambda: T.build_replacement(ins, [{**ext, "value": 59000}], 1000, 110, 20, ch), "cancel the payment instead")
+    c = T.build_replacement(ins, [{**ext, "value": 59000}], 1000, 110, 20, ch, cancel=True)
+    eq(len(c["tx"]["outputs"]), 1); assert c["fee"] >= 1000 + c["vsize"] and c["fee"] >= c["vsize"] * 20
+    r = T.build_replacement(ins, [{**ext, "value": 59000}], 1000, 110, 20, ch, [coin(30000)])
+    eq(len(r["tx"]["inputs"]), 2); eq(len(r["tx"]["outputs"]), 2); eq(r["tx"]["outputs"][0]["value"], 59000)
+    outs = [ext, {"script": ch, "value": 1000, "mine": "same"}]
+    keep = T.build_replacement([coin(52000)], outs, 1000, 141, 10, ch)
+    eq(keep["fee"], 1410); eq(keep["tx"]["outputs"][1]["value"], 590)
+    drop = T.build_replacement([coin(52000)], outs, 1000, 141, 11, ch)
+    eq(len(drop["tx"]["outputs"]), 1); eq(drop["fee"], 2000)
+    low = T.build_replacement([coin(52000)], outs, 1000, 141, 0.1, ch)
+    eq(low["fee"], 1141); eq(ext["value"], 50000)
+
+
+@test
+def engine_speed_up_and_cancel():
+    f, mat, live = WALLET["f"], WALLET["mat"], WALLET["live"]
+    chain = FakeChain()
+    eng = G.Engine(live.net, live.live_seed, live.vault_pub, chain)
+    out = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+    out_script = E.address_to_script(out, live.net)[0]
+    chain.fund(eng.live.key(0, 0)["address"], 150000)
+    chain.fund(eng.live.key(0, 1)["address"], 40000)
+    chain.fund(eng.vault.key(0, 0)["address"], 900000)
+    eng.sync()
+
+    def send(plan, signed):
+        chain.pend(signed, plan)
+        eng.sync()
+        return signed["txid"]
+
+    def find(i):
+        return next((t for t in eng.history if t["txid"] == i), None)
+    p = eng.plan("live", out, 50000, 0.1)
+    i1 = send(p, eng.sign_live(p))
+    eq(find(i1)["kind"], "sent"); eq(eng.replaceable(find(i1)), (True, "live"))
+    up = eng.plan_replacement(i1[:10], 5)
+    eq(next(o for o in up["tx"]["outputs"] if o["script"] == out_script)["value"], 50000)
+    assert all(any(j["txid"] == i["txid"] and j["vout"] == i["vout"] for j in up["tx"]["inputs"]) for i in p["tx"]["inputs"])
+    assert up["fee"] >= p["fee"] + up["vsize"] and up["fee"] >= up["vsize"] * 5
+    eq(up["amount"], 50000); eq(up["to"], out); eq(up["replaces"], i1)
+    s_up = eng.sign_live(up)
+    cancel = eng.plan_replacement(i1, 1, cancel=True)
+    eq(len(cancel["tx"]["outputs"]), 1); eq(cancel["tx"]["outputs"][0]["script"], eng.live.change_key()["script"])
+    eq(cancel["amount"] + cancel["fee"], sum(i["value"] for i in p["tx"]["inputs"]))
+    i2 = send(up, s_up)
+    assert find(i1) is None, "original replaced"
+    p3 = eng.plan("live", out, 60000, 1)
+    assert any(i["txid"] == i2 for i in p3["tx"]["inputs"])
+    i3 = send(p3, eng.sign_live(p3))
+    raises(lambda: eng.plan_replacement(i2, 9), "newer payment")
+    assert eng.replaceable(find(i3))[0]
+    rid = chain.fund(eng.live.key(0, 2)["address"], 5000, False)
+    eng.sync()
+    assert "Only the sender" in eng.replaceable(find(rid))[1]
+    assert "already confirmed" in eng.replaceable(next(t for t in eng.history if t["confirmed"]))[1]
+    raises(lambda: eng.plan_replacement("ab" * 32, 2), "No payment matches")
+    pm = eng.plan("vault", "live", 300000, 0.5)
+    im = send(pm, eng.sign_vault(pm, f, live, "vault password 2", mat))
+    upm = eng.plan_replacement(im, 4)
+    eq((upm["from"], upm["to"], upm["amount"]), ("vault", "live", 300000))
+    raises(lambda: eng.plan_replacement(im, 4, cancel=True), "Speed it up instead")
+    raises(lambda: eng.sign_live(upm), "wrong account")
+    eng.sign_vault(upm, f, live, "vault password 2", mat)
 
 
 def cross(d):
@@ -317,3 +416,4 @@ if "--cross" in sys.argv:
 print("\n".join(results))
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
+

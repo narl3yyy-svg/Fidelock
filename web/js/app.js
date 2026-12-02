@@ -14,7 +14,7 @@ import { qrSvg } from './core/qr.js';
 import { estimateVsize } from './core/tx.js';
 import { fetchUsdPrice, formatUsd, saneUsd } from './core/price.js';
 
-export const VERSION = '1.0.8';
+export const VERSION = '1.0.9';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -526,18 +526,73 @@ function activity() {
     return h('div', { class: 'card list' }, h('div', { class: 'empty' }, e.lastSync ? 'No activity yet. Tap Receive to get your first address.' : 'Loading…'));
   }
   const rows = items.slice(0, 50).map((t) => {
-    let title, amt, ic;
-    if (t.kind === 'to-vault') { title = 'Moved to cold vault'; amt = t.vault; ic = 'shield'; } else if (t.kind === 'to-live') { title = 'Moved to live wallet'; amt = t.live; ic = 'wallet'; } else if (t.kind === 'received') {
-      title = t.vault > 0 && t.live <= 0 ? 'Received · Cold vault' : 'Received · Live wallet';
-      amt = t.live + t.vault; ic = 'receive';
-    } else { title = t.vault < 0 ? 'Sent · Cold vault' : 'Sent'; amt = t.live + t.vault; ic = 'send'; }
-    const status = t.confirmed ? when(t.time) : 'Pending';
+    const { title, amt, ic } = describeTx(t);
+    const canChange = !t.confirmed && S.engine.replaceable(t).ok;
+    const status = t.confirmed ? when(t.time) : canChange ? 'Pending · tap to speed up' : 'Pending';
     const body = [h('div', { class: 'ico' }, icon(t.confirmed ? ic : 'clock')),
       h('div', { class: 'main' }, h('div', { class: 'title' }, title), h('div', { class: 'when' }, status)),
       h('div', { class: 'amt' + (amt > 0 && !t.kind.startsWith('to-') ? ' pos' : '') }, t.kind && t.kind.startsWith('to-') ? fmtSats(Math.abs(amt)) : fmtSats(amt, undefined, true))];
+    if (!t.confirmed) return h('a', { class: 'row tx', href: '#', onclick: (ev) => { ev.preventDefault(); openPayment(t); } }, body);
     return h('a', { class: 'row tx', href: `${net.explorer}/tx/${t.txid}`, target: '_blank', rel: 'noopener noreferrer' }, body);
   });
   return h('div', { class: 'card list' }, rows);
+}
+
+function describeTx(t) {
+  if (t.kind === 'to-vault') return { title: 'Moved to cold vault', amt: t.vault, ic: 'shield' };
+  if (t.kind === 'to-live') return { title: 'Moved to live wallet', amt: t.live, ic: 'wallet' };
+  if (t.kind === 'self') return { title: t.vault < 0 ? 'Payment cancelled · Cold vault' : 'Payment cancelled', amt: t.live + t.vault, ic: 'x' };
+  if (t.kind === 'received') return { title: t.vault > 0 && t.live <= 0 ? 'Received · Cold vault' : 'Received · Live wallet', amt: t.live + t.vault, ic: 'receive' };
+  return { title: t.vault < 0 ? 'Sent · Cold vault' : 'Sent', amt: t.live + t.vault, ic: 'send' };
+}
+const withUsd = (sats) => fmtSats(sats) + (fmtUsd(sats) ? ` · ≈ ${fmtUsd(sats)}` : '');
+
+// ---------- pending payment: speed up or cancel ----------
+function openPayment(t, sh = sheet('Pending payment')) {
+  const net = getNetwork(S.file.network);
+  const r = S.engine.replaceable(t);
+  const { title, amt } = describeTx(t);
+  if (t.kind === 'self') sh.body.closest('.sheet').querySelector('h2').textContent = 'Pending cancel';
+  const vsize = t.raw && t.raw.weight ? Math.ceil(t.raw.weight / 4) : 0;
+  const outgoing = t.kind !== 'received';
+  sh.set(
+    h('div', { class: 'card' },
+      kv('Payment', title),
+      t.kind === 'self'
+        ? kv('Coming back to you', withUsd(t.raw ? t.raw.vout.reduce((s, o) => s + o.value, 0) : 0))
+        : kv('Amount', withUsd(Math.abs(t.kind === 'sent' ? t.external || -amt : amt))),
+      outgoing ? kv('Network fee paid', withUsd(t.fee) + (vsize ? ` (${Math.round((t.fee / vsize) * 10) / 10} sat/vB)` : '')) : null,
+      kv('Status', 'Waiting for confirmation')),
+    r.ok
+      ? note('', t.kind === 'sent'
+        ? 'Taking too long? Pay a higher fee to speed it up, or cancel it to get the coins back. Either works only until the payment confirms.'
+        : t.kind === 'self'
+          ? 'This sends your coins back to you in place of the cancelled payment. If it is taking too long, pay a higher fee to speed it up.'
+          : 'Taking too long? Pay a higher fee to speed it up. This works only until it confirms.')
+      : note('', r.why),
+    r.ok ? h('button', { class: 'btn', onclick: () => openReplace(sh, t, false) }, icon('zap'), 'Speed up') : null,
+    r.ok && t.kind === 'sent' ? h('button', { class: 'btn secondary', onclick: () => openReplace(sh, t, true) }, icon('x'), 'Cancel payment') : null,
+    h('a', { class: 'btn secondary', href: `${net.explorer}/tx/${t.txid}`, target: '_blank', rel: 'noopener noreferrer' }, 'View on explorer'));
+  loadPrice();
+}
+
+function openReplace(sh, t, cancel) {
+  const fee = feePicker(null, cancel ? 'normal' : 'fast');
+  const err = h('div');
+  const next = h('button', { class: 'btn', onclick: async () => {
+    err.replaceChildren();
+    const done = busy(next, 'Preparing…');
+    try {
+      const plan = await S.engine.planReplacement({ txid: t.txid, feeRate: fee.rate(), cancel });
+      reviewOnchain(sh, plan, () => openReplace(sh, t, cancel));
+    } catch (e) { done(); err.append(note('bad', e.message)); }
+  } }, 'Review');
+  sh.set(backBtn(() => openPayment(t, sh)),
+    h('h3', null, cancel ? 'Cancel this payment' : 'Speed up this payment'),
+    note('', cancel
+      ? 'Cancelling sends the coins back to your wallet with a higher fee, so the network takes it instead of the payment. If the payment confirms first, it goes through and the cancel is dropped.'
+      : 'The payment stays exactly the same; only the fee goes up. The network requires a replacement to pay more than the old fee, so even Slow costs a little more than before.'),
+    fee.el, err, next);
 }
 
 // ---------- receive ----------
@@ -573,10 +628,10 @@ function openReceive(which = 'live') {
 // Fee choice in plain words: how long it takes and roughly what it costs. The cost is
 // for a typical payment; the exact fee is shown on the review screen before sending.
 const TYPICAL_VSIZE = estimateVsize(1, [new Uint8Array(22), new Uint8Array(22)]);
-function feePicker(onChange) {
+function feePicker(onChange, initial = 'normal') {
   let live = !!S.fees;
   let f = S.fees || { fast: 10, normal: 5, slow: 2 };
-  let pick = 'normal';
+  let pick = initial;
   const cost = (rate) => {
     const sats = Math.ceil(rate * TYPICAL_VSIZE);
     const usd = fmtUsd(sats);
@@ -618,7 +673,7 @@ function feePicker(onChange) {
       feedback.textContent += ` That is more than Fast needs (${f.fast}), so you would pay extra without it arriving sooner.`;
     }
   };
-  custom.addEventListener('input', () => { pick = custom.value.trim() ? 'custom' : 'normal'; showFeedback(); render(); onChange && onChange(); });
+  custom.addEventListener('input', () => { pick = custom.value.trim() ? 'custom' : initial; showFeedback(); render(); onChange && onChange(); });
   render();
   const guide = h('p', { class: 'muted' });
   const showRates = () => {
@@ -676,7 +731,9 @@ function reviewOnchain(sh, plan, back) {
   const auth = plan.from === 'vault' ? vaultAuth() : null;
   const err = h('div');
   const pct = plan.fee / plan.amount;
-  const dest = plan.to === 'live' ? 'Your live wallet' : plan.to === 'vault' ? 'Your cold vault' : plan.recipient.address;
+  const own = (a) => (a === 'live' ? 'Your live wallet' : a === 'vault' ? 'Your cold vault' : null);
+  const dest = own(plan.to) || plan.recipient.address;
+  const replacing = !!plan.replaces;
   const send = h('button', { class: 'btn ' + (plan.from === 'vault' ? 'vault' : 'live'), onclick: async () => {
     err.replaceChildren();
     const done = busy(send, plan.from === 'vault' ? 'Opening vault and signing…' : 'Signing…');
@@ -692,13 +749,32 @@ function reviewOnchain(sh, plan, back) {
       await S.engine.broadcast(signed);
       sh.set(h('div', { class: 'stack center' },
         h('div', { class: 'acct live' }, h('div', { class: 'dot', style: 'margin:8px auto' }, icon('check'))),
-        h('h2', null, plan.to === 'vault' ? 'Moved to your cold vault' : plan.to === 'live' ? 'Moved to your live wallet' : 'Sent'),
-        h('p', { class: 'muted' }, `${fmtSats(plan.amount)} is on its way. It confirms in the next blocks.`),
+        h('h2', null, plan.cancel ? 'Cancel sent' : replacing ? 'Sped up' : plan.to === 'vault' ? 'Moved to your cold vault' : plan.to === 'live' ? 'Moved to your live wallet' : 'Sent'),
+        h('p', { class: 'muted' }, plan.cancel
+          ? `${fmtSats(plan.amount)} is coming back to ${own(plan.to).toLowerCase()}. If the original payment confirms first, it goes through instead.`
+          : replacing ? 'The payment now pays a higher fee and should confirm sooner.'
+            : `${fmtSats(plan.amount)} is on its way. It confirms in the next blocks.`),
         h('a', { class: 'btn secondary', href: `${net.explorer}/tx/${signed.txid}`, target: '_blank', rel: 'noopener noreferrer' }, 'View on explorer'),
         h('button', { class: 'btn', onclick: () => sh.close() }, 'Done')));
       setTimeout(() => refresh(false), 2500);
     } catch (e) { done(); err.append(note('bad', e.message)); }
-  } }, plan.from === 'vault' ? icon('shield') : icon('send'), plan.to === 'live' || plan.to === 'vault' ? 'Move now' : 'Send now');
+  } }, plan.from === 'vault' ? icon('shield') : icon(replacing ? 'zap' : 'send'),
+  plan.cancel ? 'Cancel payment now' : replacing ? 'Speed up now' : plan.to === 'live' || plan.to === 'vault' ? 'Move now' : 'Send now');
+  if (replacing) {
+    const orig = own(plan.original.to) || plan.original.to;
+    sh.set(backBtn(back),
+      h('div', { class: 'card' },
+        plan.cancel ? kv('Cancelling', `${fmtSats(plan.original.amount)} to ${orig}`, !own(plan.original.to)) : kv('Payment to', orig, !own(plan.original.to)),
+        plan.cancel ? kv('Back to', own(plan.to)) : kv('Amount', withUsd(plan.amount)),
+        plan.cancel ? kv('You get back', withUsd(plan.amount)) : null,
+        kv('Fee paid before', withUsd(plan.oldFee)),
+        kv('New fee', withUsd(plan.fee)),
+        plan.cancel ? null : kv('Extra cost', withUsd(plan.fee - plan.oldFee))),
+      plan.fee / plan.vsize > 150 ? note('warn', 'This network fee is unusually high right now. Go back and choose a slower speed unless you need it to confirm fast.') : null,
+      plan.cancel ? note('warn', 'If the original payment confirms before the cancel does, the payment goes through and the cancel is dropped.') : null,
+      auth ? auth.el : null, err, send);
+    return;
+  }
   sh.set(backBtn(back),
     h('div', { class: 'card' },
       kv('To', dest, plan.to !== 'live' && plan.to !== 'vault'),

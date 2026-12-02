@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.9
+
+* **Speed up or cancel a pending payment.** Tap a pending payment in Activity. **Speed up**
+  sends the same payment again with a higher fee so it confirms sooner; **Cancel** sends
+  the coins back to your wallet instead (it works only if the payment has not confirmed
+  yet). The extra fee comes from your change, or from another coin if needed, and the
+  review screen shows the old fee, the new fee and the extra cost before you confirm.
+  Moves between your accounts can be sped up too; vault payments need your password and
+  key file as usual.
+* **Command line:** `fidelock speedup <id>` and `fidelock cancel <id>`, using the id from
+  `fidelock history` (the first 8 characters are enough).
+* Activity shows a cancelled payment as "Payment cancelled" while its coins come back.
+* Fixed: a payment replaced from another device could keep showing in Activity next to
+  its replacement. Addresses with pending payments are now always checked again.
+
 ## 1.0.8
 
 * **Fees match mempool.space.** Fast, Normal and Slow now use mempool.space's own

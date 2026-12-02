@@ -1,10 +1,10 @@
 // Wallet engine: finds addresses in use, adds up balances, builds and signs payments
 // for the live wallet and the cold vault. Used by the web app and the desktop app.
 
-import { bytesToHex, wipe } from './bytes.js';
+import { bytesToHex, hexToBytes, wipe } from './bytes.js';
 import { fromSeed, fromPublic, derivePath, deriveChild, neuter } from './bip32.js';
 import { p2wpkhAddress, p2wpkhScript, addressToScript } from './networks.js';
-import { buildTransaction, signTransaction } from './tx.js';
+import { buildTransaction, buildReplacement, signTransaction, estimateVsize } from './tx.js';
 import { accountPath, unlockVault } from './walletfile.js';
 
 const GAP = { 0: 20, 1: 10 };  // receive chain, change chain (full scan)
@@ -92,9 +92,11 @@ export class Engine {
     }
     await Promise.all(found.map(async ({ k, sig, balance }) => {
       let entry = this.addrCache.get(k.address);
-      if (!entry || entry.sig !== sig) {
+      // Pending payments are always downloaded again: a payment replaced by a speed-up
+      // or cancel leaves the address totals unchanged, so its signature alone cannot tell.
+      if (!entry || entry.sig !== sig || entry.pending) {
         const [utxos, txs] = await Promise.all([balance > 0 ? this.esplora.utxos(k.address) : [], this.esplora.txs(k.address)]);
-        entry = { sig, utxos, txs };
+        entry = { sig, utxos, txs, pending: txs.some((t) => !t.status || !t.status.confirmed) };
         this.addrCache.set(k.address, entry);
       }
       for (const u of entry.utxos) {
@@ -140,10 +142,12 @@ export class Engine {
       if (delta.live < 0 && delta.vault > 0) kind = 'to-vault';
       else if (delta.vault < 0 && delta.live > 0) kind = 'to-live';
       else if (delta.live + delta.vault > 0) kind = 'received';
+      else if (external === 0) kind = 'self'; // everything came back: a cancelled payment
       else kind = 'sent';
       items.push({
         txid: t.txid, kind, live: delta.live, vault: delta.vault, external, fee: t.fee,
         confirmed: !!t.status.confirmed, time: t.status.block_time || Math.floor(Date.now() / 1000),
+        raw: t,
       });
     }
     items.sort((a, b) => (a.confirmed - b.confirmed) || (b.time - a.time));
@@ -177,6 +181,62 @@ export class Engine {
       utxos, recipient: { ...recipient, value: amount }, feeRate, changeScript: change.script, sendMax, locktime: height,
     });
     return { ...built, from, to, recipient, changeAddress: built.tx.outputs.length > 1 ? change.address : null };
+  }
+
+  _owner(addr) { return this.live.addresses.has(addr) ? 'live' : this.vault.addresses.has(addr) ? 'vault' : null; }
+
+  // Whether an unconfirmed payment can be sped up or cancelled, and from which account.
+  // Returns { ok: true, from } or { ok: false, why }.
+  replaceable(item) {
+    if (!item || !item.raw) return { ok: false, why: 'Payment not found. Refresh and try again.' };
+    if (item.confirmed) return { ok: false, why: 'This payment has already confirmed, so it can no longer be changed.' };
+    const owners = new Set(item.raw.vin.map((v) => v.prevout && this._owner(v.prevout.scriptpubkey_address)));
+    if (owners.has(null) || owners.has(undefined)) {
+      return { ok: false, why: owners.size === 1 ? 'Only the sender can speed up a payment you received. It confirms once a miner includes it.' : 'This payment also spends coins from another wallet, so Fidelock cannot change it.' };
+    }
+    if (owners.size !== 1) return { ok: false, why: 'This payment spends coins from both accounts, so Fidelock cannot change it.' };
+    if (!item.raw.vin.every((v) => v.sequence < 0xfffffffe)) return { ok: false, why: 'This payment did not allow replacement.' };
+    const later = this.history.find((t) => !t.confirmed && t.raw && t.txid !== item.txid && t.raw.vin.some((v) => v.txid === item.txid));
+    if (later) return { ok: false, why: 'A newer payment uses the change from this one, so this one cannot be changed. Speeding up the newer payment also speeds up this one.' };
+    return { ok: true, from: [...owners][0] };
+  }
+
+  // A replacement for an unconfirmed payment: cancel = false speeds it up (same
+  // payment, higher fee); cancel = true sends the coins back to the paying account.
+  async planReplacement({ txid, feeRate, cancel = false }) {
+    const item = this.history.find((t) => t.txid === txid);
+    const r = this.replaceable(item);
+    if (!r.ok) throw new Error(r.why);
+    const acct = this.account(r.from);
+    const raw = item.raw;
+    const inputs = raw.vin.map((v) => {
+      const k = acct.addresses.get(v.prevout.scriptpubkey_address);
+      return { txid: v.txid, vout: v.vout, value: v.prevout.value, pubkey: k.pubkey, path: [k.chain, k.index] };
+    });
+    const outputs = raw.vout.map((o) => {
+      const own = this._owner(o.scriptpubkey_address);
+      return { script: hexToBytes(o.scriptpubkey), value: o.value, address: o.scriptpubkey_address, mine: own === r.from ? 'same' : own ? 'other' : null };
+    });
+    const external = outputs.filter((o) => !o.mine);
+    const moved = outputs.filter((o) => o.mine === 'other');
+    const original = external.length
+      ? { to: external[0].address, amount: external.reduce((s, o) => s + o.value, 0) }
+      : moved.length
+        ? { to: r.from === 'live' ? 'vault' : 'live', amount: moved.reduce((s, o) => s + o.value, 0) }
+        : { to: r.from, amount: outputs.reduce((s, o) => s + o.value, 0) }; // a cancel: coins coming back
+    if (cancel && !external.length) throw new Error('Only a payment to someone else can be cancelled. Speed it up instead.');
+    let height = 0;
+    try { height = await this.esplora.tipHeight(); } catch { height = 0; }
+    const oldVsize = raw.weight ? Math.ceil(raw.weight / 4) : estimateVsize(inputs.length, outputs.map((o) => o.script));
+    const extraUtxos = cancel ? [] : this.spendable(acct).filter((u) => u.txid !== txid);
+    const built = buildReplacement({
+      inputs, outputs, oldFee: raw.fee, oldVsize, feeRate, changeScript: acct.changeKey().script, extraUtxos, cancel, locktime: height,
+    });
+    return {
+      ...built, from: r.from, replaces: txid, cancel, oldFee: raw.fee, original,
+      to: cancel ? r.from : original.to, amount: cancel ? built.tx.outputs[0].value : original.amount,
+      recipient: { address: cancel ? null : original.to },
+    };
   }
 
   // Signs a plan from the live wallet (already unlocked).

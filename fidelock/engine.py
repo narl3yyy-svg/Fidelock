@@ -4,7 +4,7 @@ import time
 
 from .bip32 import from_seed, from_public, derive_path, derive_child, neuter
 from .encoding import p2wpkh_address, p2wpkh_script, address_to_script
-from .tx import build_transaction, sign_transaction
+from .tx import build_transaction, build_replacement, sign_transaction, estimate_vsize
 from .walletfile import account_path, unlock_vault
 
 GAP = {0: 20, 1: 10}
@@ -82,8 +82,12 @@ class Engine:
         def load(item):
             k, sig, bal = item
             entry = self.addr_cache.get(k["address"])
-            if entry is None or entry["sig"] != sig:
-                entry = {"sig": sig, "utxos": self.esplora.utxos(k["address"]) if bal > 0 else [], "txs": self.esplora.txs(k["address"])}
+            # Pending payments are always downloaded again: a payment replaced by a speed-up
+            # or cancel leaves the address totals unchanged, so its signature alone cannot tell.
+            if entry is None or entry["sig"] != sig or entry["pending"]:
+                txs = self.esplora.txs(k["address"])
+                entry = {"sig": sig, "utxos": self.esplora.utxos(k["address"]) if bal > 0 else [], "txs": txs,
+                         "pending": any(not (t.get("status") or {}).get("confirmed") for t in txs)}
                 self.addr_cache[k["address"]] = entry
             return k, entry
         for k, entry in self.esplora.map(load, found):
@@ -118,6 +122,7 @@ class Engine:
         items = []
         for t in seen.values():
             delta = {"live": 0, "vault": 0}
+            external = 0
             for vin in t.get("vin", []):
                 pv = vin.get("prevout") or {}
                 o = owner(pv.get("scriptpubkey_address"))
@@ -127,17 +132,21 @@ class Engine:
                 o = owner(vout.get("scriptpubkey_address"))
                 if o:
                     delta[o] += vout["value"]
+                else:
+                    external += vout["value"]
             if delta["live"] < 0 < delta["vault"]:
                 kind = "to-vault"
             elif delta["vault"] < 0 < delta["live"]:
                 kind = "to-live"
             elif delta["live"] + delta["vault"] > 0:
                 kind = "received"
+            elif external == 0:
+                kind = "self"  # everything came back: a cancelled payment
             else:
                 kind = "sent"
             st = t.get("status", {})
-            items.append({"txid": t["txid"], "kind": kind, "live": delta["live"], "vault": delta["vault"], "fee": t.get("fee", 0),
-                          "confirmed": bool(st.get("confirmed")), "time": st.get("block_time") or int(time.time())})
+            items.append({"txid": t["txid"], "kind": kind, "live": delta["live"], "vault": delta["vault"], "external": external, "fee": t.get("fee", 0),
+                          "confirmed": bool(st.get("confirmed")), "time": st.get("block_time") or int(time.time()), "raw": t})
         items.sort(key=lambda i: (i["confirmed"], -i["time"]))
         return items
 
@@ -167,6 +176,77 @@ class Engine:
         built = build_transaction(utxos, {**recipient, "value": amount}, fee_rate, change["script"], send_max, height)
         built.update({"from": frm, "to": to, "recipient": recipient,
                       "change_address": change["address"] if len(built["tx"]["outputs"]) > 1 else None})
+        return built
+
+    def _owner(self, addr):
+        return "live" if addr in self.live.addresses else "vault" if addr in self.vault.addresses else None
+
+    def replaceable(self, item):
+        """(True, account) if an unconfirmed payment can be sped up or cancelled, else (False, why)."""
+        if not item or not item.get("raw"):
+            return False, "Payment not found. Refresh and try again."
+        if item["confirmed"]:
+            return False, "This payment has already confirmed, so it can no longer be changed."
+        raw = item["raw"]
+        owners = {self._owner((v.get("prevout") or {}).get("scriptpubkey_address")) for v in raw["vin"]}
+        if None in owners:
+            return False, ("Only the sender can speed up a payment you received. It confirms once a miner includes it." if len(owners) == 1
+                           else "This payment also spends coins from another wallet, so Fidelock cannot change it.")
+        if len(owners) != 1:
+            return False, "This payment spends coins from both accounts, so Fidelock cannot change it."
+        if not all(v.get("sequence", 0xFFFFFFFF) < 0xFFFFFFFE for v in raw["vin"]):
+            return False, "This payment did not allow replacement."
+        for t in self.history:
+            if not t["confirmed"] and t.get("raw") and t["txid"] != item["txid"] and any(v.get("txid") == item["txid"] for v in t["raw"]["vin"]):
+                return False, "A newer payment uses the change from this one, so this one cannot be changed. Speeding up the newer payment also speeds up this one."
+        return True, owners.pop()
+
+    def find(self, txid):
+        """The history item for a full or shortened (at least 8 characters) transaction id."""
+        txid = txid.strip().lower()
+        hits = [t for t in self.history if t["txid"] == txid or (len(txid) >= 8 and t["txid"].startswith(txid))]
+        if len(hits) != 1:
+            raise ValueError("No payment matches that id." if not hits else "Several payments match: give more of the id.")
+        return hits[0]
+
+    def plan_replacement(self, txid, fee_rate, cancel=False):
+        """Speeds up (cancel=False) or cancels an unconfirmed payment of ours."""
+        item = self.find(txid)
+        ok, why = self.replaceable(item)
+        if not ok:
+            raise ValueError(why)
+        frm = why
+        acct = self.account(frm)
+        raw = item["raw"]
+        inputs = []
+        for v in raw["vin"]:
+            k = acct.addresses[v["prevout"]["scriptpubkey_address"]]
+            inputs.append({"txid": v["txid"], "vout": v["vout"], "value": v["prevout"]["value"], "pubkey": k["pubkey"], "path": [k["chain"], k["index"]]})
+        outputs = []
+        for o in raw["vout"]:
+            own = self._owner(o.get("scriptpubkey_address"))
+            outputs.append({"script": bytes.fromhex(o["scriptpubkey"]), "value": o["value"], "address": o.get("scriptpubkey_address"),
+                            "mine": "same" if own == frm else "other" if own else None})
+        external = [o for o in outputs if not o["mine"]]
+        moved = [o for o in outputs if o["mine"] == "other"]
+        if external:
+            original = {"to": external[0]["address"], "amount": sum(o["value"] for o in external)}
+        elif moved:
+            original = {"to": "vault" if frm == "live" else "live", "amount": sum(o["value"] for o in moved)}
+        else:  # a cancel: coins coming back
+            original = {"to": frm, "amount": sum(o["value"] for o in outputs)}
+        if cancel and not external:
+            raise ValueError("Only a payment to someone else can be cancelled. Speed it up instead.")
+        try:
+            height = self.esplora.tip_height()
+        except (OSError, ValueError):
+            height = 0
+        old_vsize = -(-raw["weight"] // 4) if raw.get("weight") else estimate_vsize(len(inputs), [o["script"] for o in outputs])
+        extra = [] if cancel else [u for u in self.spendable(acct) if u["txid"] != item["txid"]]
+        built = build_replacement(inputs, outputs, raw["fee"], old_vsize, fee_rate, acct.change_key()["script"], extra, cancel, height)
+        built.update({"from": frm, "replaces": item["txid"], "cancel": cancel, "old_fee": raw["fee"], "original": original,
+                      "to": frm if cancel else original["to"], "amount": built["tx"]["outputs"][0]["value"] if cancel else original["amount"],
+                      "recipient": {"address": None if cancel else original["to"]}})
         return built
 
     def sign_live(self, plan):

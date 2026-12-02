@@ -244,17 +244,32 @@ def _review_and_send(ctx, eng, plan, keyfile_path=None):
     price = fetch_usd_price() if ctx.prefs["settings"].get("showUsd", True) else None
     usd = (lambda n: f" (≈ {format_usd(n, price[0])})") if price else (lambda n: "")
     print()
-    print(f"  From    {'Cold vault' if plan['from'] == 'vault' else 'Live wallet'}")
-    print(f"  To      {to}")
-    print(f"  Amount  {sats(plan['amount'])}{usd(plan['amount'])}")
-    print(f"  Fee     {sats(plan['fee'])}{usd(plan['fee'])}")
-    print(f"  Total   {bold(sats(plan['amount'] + plan['fee']))}{usd(plan['amount'] + plan['fee'])}")
-    if plan["fee"] > plan["amount"] * 0.1:
-        print(orange(f"  The fee is {round(plan['fee'] / plan['amount'] * 100)}% of the amount."))
+    if plan.get("replaces"):
+        orig = plan["original"]
+        orig_to = {"live": "your live wallet", "vault": "your cold vault"}.get(orig["to"], orig["to"])
+        if plan["cancel"]:
+            print(f"  Cancelling    {sats(orig['amount'])} to {orig_to}")
+            print(f"  Back to       {to}")
+            print(f"  You get back  {sats(plan['amount'])}{usd(plan['amount'])}")
+        else:
+            print(f"  Speeding up   {sats(orig['amount'])} to {orig_to}")
+        print(f"  Old fee       {sats(plan['old_fee'])}{usd(plan['old_fee'])}")
+        print(f"  New fee       {bold(sats(plan['fee']))}{usd(plan['fee'])}")
+        if plan["cancel"]:
+            print(orange("  If the original payment confirms before the cancel does, the payment goes through."))
+    else:
+        print(f"  From    {'Cold vault' if plan['from'] == 'vault' else 'Live wallet'}")
+        print(f"  To      {to}")
+        print(f"  Amount  {sats(plan['amount'])}{usd(plan['amount'])}")
+        print(f"  Fee     {sats(plan['fee'])}{usd(plan['fee'])}")
+        print(f"  Total   {bold(sats(plan['amount'] + plan['fee']))}{usd(plan['amount'] + plan['fee'])}")
+        if plan["fee"] > plan["amount"] * 0.1:
+            print(orange(f"  The fee is {round(plan['fee'] / plan['amount'] * 100)}% of the amount."))
     if rate > 150:
         print(orange("  This network fee is unusually high right now. Use --fee normal or --fee slow unless you need it fast."))
     print()
-    if not ctx.args.yes and not confirm("Send this transaction?"):
+    question = "Cancel this payment?" if plan.get("cancel") else "Speed up this payment?" if plan.get("replaces") else "Send this transaction?"
+    if not ctx.args.yes and not confirm(question):
         print("Cancelled. Nothing was sent.")
         return
     if plan["from"] == "vault":
@@ -264,7 +279,7 @@ def _review_and_send(ctx, eng, plan, keyfile_path=None):
         signed = eng.sign_live(plan)
     eng.broadcast(signed)
     net = get_network(ctx.file["network"])
-    print(green("Sent. ") + f"Transaction {signed['txid']}")
+    print(green("Cancel sent. " if plan.get("cancel") else "Sped up. " if plan.get("replaces") else "Sent. ") + f"Transaction {signed['txid']}")
     print(dim(f"{net['explorer']}/tx/{signed['txid']}"))
 
 
@@ -280,6 +295,18 @@ def cmd_send(ctx, a):
     _review_and_send(ctx, eng, plan, a.keyfile)
 
 
+def cmd_speedup(ctx, a, cancel=False):
+    eng = ctx.engine()
+    if not a.fee:
+        a.fee = "normal" if cancel else "fast"
+    plan = eng.plan_replacement(a.txid, ctx.fee_rate(eng), cancel=cancel)
+    _review_and_send(ctx, eng, plan, a.keyfile)
+
+
+def cmd_cancel(ctx, a):
+    cmd_speedup(ctx, a, cancel=True)
+
+
 def cmd_move(ctx, a):
     amount = parse_amount(a.amount)
     eng = ctx.engine()
@@ -292,12 +319,14 @@ def cmd_history(ctx, a):
     eng = ctx.engine()
     if not eng.history:
         print("No activity yet.")
-    labels = {"to-vault": "Moved to vault", "to-live": "Moved to live", "received": "Received", "sent": "Sent"}
+    labels = {"to-vault": "Moved to vault", "to-live": "Moved to live", "received": "Received", "sent": "Sent", "self": "Cancelled"}
     for t in eng.history[: a.limit]:
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(t["time"])) if t["confirmed"] else orange("pending         ")
         amt = abs(t["vault"]) if t["kind"] == "to-vault" else abs(t["live"]) if t["kind"] == "to-live" else t["live"] + t["vault"]
         shown = sats(amt) if t["kind"].startswith("to-") else sats(amt, True)
         print(f"{when}  {labels[t['kind']]:<15} {(green(shown) if amt > 0 and not t['kind'].startswith('to-') else shown):>22}  {dim(t['txid'][:16] + '…')}")
+    if any(not t["confirmed"] and eng.replaceable(t)[0] for t in eng.history[: a.limit]):
+        print(dim("\nA pending payment taking too long? fidelock speedup <id> pays a higher fee; fidelock cancel <id> gets the coins back."))
 
 
 def cmd_backup(ctx, a):
@@ -386,6 +415,13 @@ def build_parser():
     s.add_argument("--fee", help="fast (about 10 min), normal (about 30 min, default) or slow (about 1 hour), the same as mempool.space's high, medium and low priority; advanced: a fee rate in sat/vB such as 0.5")
     s.add_argument("--keyfile", help="vault key file (for to-live)")
     s.set_defaults(fn=cmd_move)
+    for name, fn, hlp, default in (("speedup", cmd_speedup, "pay a higher fee so a pending payment confirms sooner", "fast"),
+                                   ("cancel", cmd_cancel, "cancel a pending payment and get the coins back", "normal")):
+        s = sub.add_parser(name, help=hlp)
+        s.add_argument("txid", help="the payment's id from fidelock history (the first 8 or more characters are enough)")
+        s.add_argument("--fee", help=f"new speed: fast, normal or slow, or a fee rate in sat/vB (default {default}); it always pays more than the old fee")
+        s.add_argument("--keyfile", help="vault key file (for a payment from the vault)")
+        s.set_defaults(fn=fn)
     s = sub.add_parser("history", help="recent activity")
     s.add_argument("-n", "--limit", type=int, default=25); s.set_defaults(fn=cmd_history)
     s = sub.add_parser("backup", help="copy the wallet file to one or more places and check each copy")

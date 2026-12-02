@@ -96,8 +96,8 @@ cat > "$APP.new/Contents/Info.plist" <<'EOF'
   <key>CFBundleName</key><string>Fidelock</string>
   <key>CFBundleDisplayName</key><string>Fidelock</string>
   <key>CFBundleIdentifier</key><string>app.fidelock.wallet</string>
-  <key>CFBundleVersion</key><string>1.0.8</string>
-  <key>CFBundleShortVersionString</key><string>1.0.8</string>
+  <key>CFBundleVersion</key><string>1.0.9</string>
+  <key>CFBundleShortVersionString</key><string>1.0.9</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Fidelock</string>
   <key>CFBundleIconFile</key><string>Fidelock</string>

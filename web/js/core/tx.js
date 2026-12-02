@@ -134,6 +134,77 @@ export function buildTransaction({ utxos, recipient, feeRate, changeScript, send
   return { tx, fee, vsize: estimateVsize(inputs.length, outputs.map((o) => o.script)), amount: outputs[0].value };
 }
 
+// ---------- replacing an unconfirmed payment (BIP125 Replace-By-Fee) ----------
+// A replacement must pay more than the payment it replaces: its whole old fee plus at
+// least this rate for its own size, and a higher rate than before. Recent nodes ask for
+// 0.1 sat/vB more; 1 sat/vB also satisfies older ones.
+export const INCREMENTAL_FEE_RATE = 1; // sat/vB
+
+export function replacementFee(vsize, feeRate, oldFee, oldVsize) {
+  return Math.max(
+    Math.ceil(vsize * feeRate),
+    oldFee + Math.ceil(vsize * INCREMENTAL_FEE_RATE),
+    Math.ceil(vsize * (oldFee / oldVsize + INCREMENTAL_FEE_RATE)),
+  );
+}
+
+// Builds a replacement for an unconfirmed payment of ours that spends the same coins.
+// inputs:  the payment's coins [{ txid, vout, value, pubkey, path }]
+// outputs: the payment's outputs [{ script, value, mine }]; mine is 'same' for an output
+//          back to the paying account (change), 'other' for our other account, else null.
+// Speed up keeps every payment exactly as it was and takes the extra fee from the change
+// (adding another coin from extraUtxos when needed). Cancel sends all of the coins back
+// to changeScript instead.
+export function buildReplacement({ inputs, outputs, oldFee, oldVsize, feeRate, changeScript, extraUtxos = [], cancel = false, locktime = 0 }) {
+  if (!(feeRate >= MIN_FEE_RATE && feeRate <= MAX_FEE_RATE)) throw new Error(`Fee rate must be between ${MIN_FEE_RATE} and ${MAX_FEE_RATE} sat/vB.`);
+  if (!inputs.length || !outputs.length) throw new Error('internal error: empty payment');
+  if (!Number.isSafeInteger(oldFee) || oldFee < 0 || !(oldVsize > 0)) throw new Error('internal error: unknown old fee');
+  const sum = (a) => a.reduce((s, x) => s + x.value, 0);
+  const ins = inputs.slice();
+  const finish = (outs, fee) => {
+    const txInputs = ins.map((u) => ({ txid: u.txid, vout: u.vout, sequence: SEQUENCE_RBF, value: u.value, pubkey: u.pubkey, path: u.path }));
+    const txOutputs = outs.map((o) => ({ script: o.script, value: o.value, ...(o.mine === 'same' ? { change: true } : {}) }));
+    const tx = { version: 2, inputs: txInputs, outputs: txOutputs, locktime };
+    if (sum(txInputs) - sum(txOutputs) !== fee) throw new Error('internal error: fee mismatch');
+    for (const o of txOutputs) if (!(Number.isSafeInteger(o.value) && o.value > 0)) throw new Error('internal error: bad output');
+    return { tx, fee, vsize: estimateVsize(txInputs.length, txOutputs.map((o) => o.script)) };
+  };
+
+  if (cancel) {
+    const vsize = estimateVsize(ins.length, [changeScript]);
+    const fee = replacementFee(vsize, feeRate, oldFee, oldVsize);
+    const value = sum(ins) - fee;
+    if (value < CHANGE_DUST) throw new Error('These coins are too small to pay the fee needed to cancel this payment.');
+    return finish([{ script: changeScript, value, mine: 'same' }], fee);
+  }
+
+  const extras = extraUtxos.slice().sort((a, b) => (b.confirmed - a.confirmed) || (b.value - a.value));
+  for (let added = 0; added <= extras.length; added++) {
+    if (added > 0) ins.push(extras[added - 1]);
+    const outs = outputs.map((o) => ({ ...o }));
+    // The output that pays the extra: our change first, then a move to our other account.
+    let a = outs.findIndex((o) => o.mine === 'same');
+    if (a < 0) a = outs.findIndex((o) => o.mine === 'other');
+    if (a < 0 && added > 0) { outs.push({ script: changeScript, value: 0, mine: 'same' }); a = outs.length - 1; }
+    if (a < 0) continue; // nothing of ours to take the fee from yet: add a coin
+    const inTotal = sum(ins);
+    const others = sum(outs) - outs[a].value;
+    const vsize = estimateVsize(ins.length, outs.map((o) => o.script));
+    const fee = replacementFee(vsize, feeRate, oldFee, oldVsize);
+    const left = inTotal - others - fee;
+    if (left >= CHANGE_DUST) { outs[a].value = left; return finish(outs, fee); }
+    // Change too small to keep: leave it out and let the leftover pay the fee.
+    if (outs[a].mine === 'same' && outs.length > 1) {
+      const rest = outs.filter((_, j) => j !== a);
+      const fee2 = inTotal - sum(rest);
+      if (fee2 >= replacementFee(estimateVsize(ins.length, rest.map((o) => o.script)), feeRate, oldFee, oldVsize)) return finish(rest, fee2);
+    }
+  }
+  throw new Error(extras.length
+    ? 'Not enough coins in this account to pay the higher fee.'
+    : 'There are no other coins in this account to pay the higher fee. You can cancel the payment instead, or add coins and try again.');
+}
+
 // Signs every input. getPrivateKey(input) must return the 32-byte key for input.path.
 export function signTransaction(tx, getPrivateKey) {
   tx.inputs.forEach((inp, idx) => {

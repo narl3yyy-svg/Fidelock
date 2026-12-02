@@ -131,6 +131,78 @@ def build_transaction(utxos, recipient, fee_rate, change_script, send_max=False,
     return {"tx": tx, "fee": fee, "vsize": estimate_vsize(len(inputs), [o["script"] for o in outputs]), "amount": outputs[0]["value"]}
 
 
+# ---------- replacing an unconfirmed payment (BIP125 Replace-By-Fee) ----------
+# A replacement must pay its whole old fee plus at least this rate for its own size, and a
+# higher rate than before. Recent nodes ask for 0.1 sat/vB more; 1 also satisfies older ones.
+INCREMENTAL_FEE_RATE = 1
+
+
+def replacement_fee(vsize, fee_rate, old_fee, old_vsize):
+    return max(math.ceil(vsize * fee_rate),
+               old_fee + math.ceil(vsize * INCREMENTAL_FEE_RATE),
+               math.ceil(vsize * (old_fee / old_vsize + INCREMENTAL_FEE_RATE)))
+
+
+def build_replacement(inputs, outputs, old_fee, old_vsize, fee_rate, change_script, extra_utxos=(), cancel=False, locktime=0):
+    """Replacement for an unconfirmed payment of ours spending the same coins.
+    outputs: [{script, value, mine}] with mine 'same' (change), 'other' (our other account) or None.
+    Speed up keeps every payment as it was and takes the extra fee from the change (adding a
+    coin from extra_utxos if needed); cancel sends all of the coins back to change_script."""
+    if not (MIN_FEE_RATE <= fee_rate <= MAX_FEE_RATE):
+        raise ValueError(f"Fee rate must be between {MIN_FEE_RATE} and {MAX_FEE_RATE} sat/vB.")
+    if not inputs or not outputs:
+        raise ValueError("internal error: empty payment")
+    if not isinstance(old_fee, int) or old_fee < 0 or not old_vsize > 0:
+        raise ValueError("internal error: unknown old fee")
+    ins = list(inputs)
+
+    def finish(outs, fee):
+        tx_in = [{"txid": u["txid"], "vout": u["vout"], "sequence": SEQUENCE_RBF, "value": u["value"], "pubkey": u["pubkey"], "path": u["path"]} for u in ins]
+        tx_out = [{"script": o["script"], "value": o["value"], **({"change": True} if o.get("mine") == "same" else {})} for o in outs]
+        if sum(i["value"] for i in tx_in) - sum(o["value"] for o in tx_out) != fee:
+            raise AssertionError("internal error: fee mismatch")
+        if any(not isinstance(o["value"], int) or o["value"] <= 0 for o in tx_out):
+            raise AssertionError("internal error: bad output")
+        tx = {"version": 2, "inputs": tx_in, "outputs": tx_out, "locktime": locktime}
+        return {"tx": tx, "fee": fee, "vsize": estimate_vsize(len(tx_in), [o["script"] for o in tx_out])}
+
+    if cancel:
+        vsize = estimate_vsize(len(ins), [change_script])
+        fee = replacement_fee(vsize, fee_rate, old_fee, old_vsize)
+        value = sum(u["value"] for u in ins) - fee
+        if value < CHANGE_DUST:
+            raise ValueError("These coins are too small to pay the fee needed to cancel this payment.")
+        return finish([{"script": change_script, "value": value, "mine": "same"}], fee)
+
+    extras = sorted(extra_utxos, key=lambda u: (not u["confirmed"], -u["value"]))
+    for added in range(len(extras) + 1):
+        if added:
+            ins.append(extras[added - 1])
+        outs = [dict(o) for o in outputs]
+        a = next((j for j, o in enumerate(outs) if o.get("mine") == "same"), -1)
+        if a < 0:
+            a = next((j for j, o in enumerate(outs) if o.get("mine") == "other"), -1)
+        if a < 0 and added:
+            outs.append({"script": change_script, "value": 0, "mine": "same"})
+            a = len(outs) - 1
+        if a < 0:
+            continue
+        in_total = sum(u["value"] for u in ins)
+        others = sum(o["value"] for o in outs) - outs[a]["value"]
+        fee = replacement_fee(estimate_vsize(len(ins), [o["script"] for o in outs]), fee_rate, old_fee, old_vsize)
+        left = in_total - others - fee
+        if left >= CHANGE_DUST:
+            outs[a]["value"] = left
+            return finish(outs, fee)
+        if outs[a].get("mine") == "same" and len(outs) > 1:
+            rest = [o for j, o in enumerate(outs) if j != a]
+            fee2 = in_total - sum(o["value"] for o in rest)
+            if fee2 >= replacement_fee(estimate_vsize(len(ins), [o["script"] for o in rest]), fee_rate, old_fee, old_vsize):
+                return finish(rest, fee2)
+    raise ValueError("Not enough coins in this account to pay the higher fee." if extras else
+                     "There are no other coins in this account to pay the higher fee. You can cancel the payment instead, or add coins and try again.")
+
+
 def _parse_der(d):
     if len(d) < 9 or d[0] != 0x30 or d[1] != len(d) - 3 or d[-1] != 1:
         return None

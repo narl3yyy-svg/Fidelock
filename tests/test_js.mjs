@@ -246,6 +246,26 @@ class FakeChain {
   async tipHeight() { return 250000; }
   async feeRates() { return { fast: 5, normal: 3, slow: 1 }; }
   async broadcast(hex, txid) { this.broadcasts.push({ hex, txid }); return txid; }
+  // Puts one of our signed payments in the fake mempool, the way a server reports it.
+  // A replacement removes the payment it replaces.
+  pend(signed, plan, hrp = 'tb') {
+    const addrOf = (script) => E.encodeSegwit(hrp, 0, script.slice(2));
+    if (plan.replaces) {
+      this.txmap.delete(plan.replaces);
+      for (const e of this.addrs.values()) { e.txids.delete(plan.replaces); e.utxos = e.utxos.filter((u) => u.txid !== plan.replaces); }
+    }
+    for (const i of plan.tx.inputs) {
+      const e = this._entry(addrOf(N.p2wpkhScript(i.pubkey)));
+      e.utxos = e.utxos.filter((u) => !(u.txid === i.txid && u.vout === i.vout));
+    }
+    const tx = { txid: signed.txid, fee: plan.fee, weight: signed.vsize * 4, status: { confirmed: false },
+      vin: plan.tx.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence, prevout: { scriptpubkey_address: addrOf(N.p2wpkhScript(i.pubkey)), value: i.value } })),
+      vout: plan.tx.outputs.map((o) => ({ scriptpubkey: hx(o.script), scriptpubkey_address: addrOf(o.script), value: o.value })) };
+    this.txmap.set(tx.txid, tx);
+    for (const a of new Set([...tx.vin.map((v) => v.prevout.scriptpubkey_address), ...tx.vout.map((v) => v.scriptpubkey_address)])) this._entry(a).txids.add(tx.txid);
+    tx.vout.forEach((o, n) => this._entry(o.scriptpubkey_address).utxos.push({ txid: tx.txid, vout: n, value: o.value, status: { confirmed: false } }));
+    return tx.txid;
+  }
 }
 
 await test('engine: sync, move to vault, vault to live, send out', async () => {
@@ -291,6 +311,93 @@ await test('engine: sync, move to vault, vault to live, send out', async () => {
   await throws(() => eng.plan({ from: 'live', to: 'bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu', amount: 1000, feeRate: 2 }), /different network/);
   eng.lock();
   threw = false; try { eng.signLive(p1); } catch { threw = true; } ok(threw, 'locked wallet cannot sign');
+});
+
+await test('replacement fee rules', async () => {
+  const pub = () => S.getPublicKey(randomBytes(32));
+  const coin = (v, confirmed = true) => ({ txid: hx(randomBytes(32)), vout: 0, value: v, confirmed, pubkey: pub(), path: [0, 0] });
+  const ext = { script: N.p2wpkhScript(pub()), value: 50000, mine: null };
+  const changeScript = N.p2wpkhScript(pub());
+  // Everything was sent (no change) and there are no other coins: only cancel works.
+  const ins = [coin(60000)];
+  await throws(() => T.buildReplacement({ inputs: ins, outputs: [{ ...ext, value: 59000 }], oldFee: 1000, oldVsize: 110, feeRate: 20, changeScript }), /cancel the payment instead/);
+  const c = T.buildReplacement({ inputs: ins, outputs: [{ ...ext, value: 59000 }], oldFee: 1000, oldVsize: 110, feeRate: 20, changeScript, cancel: true });
+  eq(c.tx.outputs.length, 1); eq(hx(c.tx.outputs[0].script), hx(changeScript)); ok(c.fee >= 1000 + c.vsize && c.fee >= c.vsize * 20);
+  // With another coin it is added, with new change; the payment is unchanged.
+  const r = T.buildReplacement({ inputs: ins, outputs: [{ ...ext, value: 59000 }], oldFee: 1000, oldVsize: 110, feeRate: 20, changeScript, extraUtxos: [coin(30000)] });
+  eq(r.tx.inputs.length, 2); eq(r.tx.outputs.length, 2); eq(r.tx.outputs[0].value, 59000); ok(r.fee >= 1000 + r.vsize);
+  // Change that would fall below the minimum goes into the fee.
+  const keep = T.buildReplacement({ inputs: [coin(52000)], outputs: [ext, { script: changeScript, value: 1000, mine: 'same' }], oldFee: 1000, oldVsize: 141, feeRate: 10, changeScript });
+  eq(keep.tx.outputs.length, 2); eq(keep.fee, 1410); eq(keep.tx.outputs[1].value, 590);
+  const drop = T.buildReplacement({ inputs: [coin(52000)], outputs: [ext, { script: changeScript, value: 1000, mine: 'same' }], oldFee: 1000, oldVsize: 141, feeRate: 11, changeScript });
+  eq(drop.tx.outputs.length, 1); eq(drop.fee, 2000); eq(drop.tx.outputs[0].value, 50000);
+  // Even a low chosen rate pays the old fee plus 1 sat/vB, at a higher rate than before.
+  const low = T.buildReplacement({ inputs: [coin(52000)], outputs: [ext, { script: changeScript, value: 1000, mine: 'same' }], oldFee: 1000, oldVsize: 141, feeRate: 0.1, changeScript });
+  eq(low.fee, 1141); ok(low.fee / low.vsize > 1000 / 141);
+  eq(ext.value, 50000, 'inputs to the builder are not changed');
+  ok(low.tx.inputs.every((i) => i.sequence === T.SEQUENCE_RBF));
+});
+
+await test('engine: speed up and cancel pending payments', async () => {
+  const live = await W.unlockLive(wallet, 'live password 1');
+  const chain = new FakeChain();
+  const eng = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: chain });
+  const OUT = 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx';
+  const outScript = hx(N.addressToScript(OUT, live.net).script);
+  chain.fund(eng.live.key(0, 0).address, 150000);
+  chain.fund(eng.live.key(0, 1).address, 40000);
+  chain.fund(eng.vault.key(0, 0).address, 900000);
+  await eng.sync();
+  const send = async (plan, signed) => { chain.pend(signed, plan); await eng.sync(); return signed.txid; };
+  const find = (id) => eng.history.find((t) => t.txid === id);
+
+  const p = await eng.plan({ from: 'live', to: OUT, amount: 50000, feeRate: 0.1 });
+  const id = await send(p, eng.signLive(p));
+  eq(find(id).kind, 'sent'); eq(eng.replaceable(find(id)).from, 'live');
+
+  // Speed up: the same payment with a higher fee taken from the change.
+  const up = await eng.planReplacement({ txid: id, feeRate: 5 });
+  eq(up.tx.outputs.find((o) => hx(o.script) === outScript).value, 50000, 'recipient gets the same amount');
+  ok(p.tx.inputs.every((i) => up.tx.inputs.some((j) => j.txid === i.txid && j.vout === i.vout)), 'spends the same coins');
+  ok(up.fee >= p.fee + up.vsize && up.fee >= Math.ceil(up.vsize * 5), 'pays enough more');
+  eq(up.amount, 50000); eq(up.to, OUT); eq(up.oldFee, p.fee); eq(up.replaces, id);
+  const sUp = eng.signLive(up);
+  ok(sUp.vsize <= up.vsize);
+
+  // Cancel: all of the coins back to a fresh change address.
+  const cancel = await eng.planReplacement({ txid: id, feeRate: 1, cancel: true });
+  eq(cancel.tx.outputs.length, 1); eq(hx(cancel.tx.outputs[0].script), hx(eng.live.changeKey().script));
+  eq(cancel.amount + cancel.fee, p.tx.inputs.reduce((s, i) => s + i.value, 0)); ok(cancel.fee >= p.fee + cancel.vsize);
+  eq(cancel.to, 'live');
+
+  // Once broadcast, the speed-up replaces the original and can be sped up again.
+  const id2 = await send(up, sUp);
+  ok(!find(id), 'original replaced');
+  ok((await eng.planReplacement({ txid: id2, feeRate: 5 })).fee >= up.fee + up.vsize);
+
+  // A newer payment that spends its change blocks it.
+  const p3 = await eng.plan({ from: 'live', to: OUT, amount: 60000, feeRate: 1 });
+  ok(p3.tx.inputs.some((i) => i.txid === id2), 'spends the pending change');
+  const id3 = await send(p3, eng.signLive(p3));
+  await throws(() => eng.planReplacement({ txid: id2, feeRate: 9 }), /newer payment/);
+  ok(eng.replaceable(find(id3)).ok);
+
+  // Received and confirmed payments cannot be changed.
+  const rid = chain.fund(eng.live.key(0, 2).address, 5000, false);
+  await eng.sync();
+  ok(/Only the sender/.test(eng.replaceable(find(rid)).why));
+  ok(/already confirmed/.test(eng.replaceable(eng.history.find((t) => t.confirmed)).why));
+  await throws(() => eng.planReplacement({ txid: 'ab'.repeat(32), feeRate: 2 }), /not found/);
+
+  // Moves between your accounts can be sped up (with the vault key file), not cancelled.
+  const pm = await eng.plan({ from: 'vault', to: 'live', amount: 300000, feeRate: 0.5 });
+  const idm = await send(pm, await eng.signVault(pm, wallet, live, 'vault password 2', keyfile.material));
+  eq(find(idm).kind, 'to-live');
+  const upm = await eng.planReplacement({ txid: idm, feeRate: 4 });
+  eq(upm.from, 'vault'); eq(upm.to, 'live'); eq(upm.amount, 300000);
+  await throws(() => eng.planReplacement({ txid: idm, feeRate: 4, cancel: true }), /Speed it up instead/);
+  let threw = false; try { eng.signLive(upm); } catch { threw = true; } ok(threw, 'vault replacement needs the vault');
+  await eng.signVault(upm, wallet, live, 'vault password 2', keyfile.material);
 });
 
 // Write a wallet for the Python cross-check (tests/test_py.py reads it).

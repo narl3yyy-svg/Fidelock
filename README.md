@@ -31,7 +31,7 @@ for as long as browsers and Python do.
 
 | | |
 |---|---|
-| 🟠 **Live wallet** | Native SegWit (`bc1q…`) addresses, a fresh address for every payment, fee presets with a custom option, send-max, and Replace-By-Fee enabled. |
+| 🟠 **Live wallet** | Native SegWit (`bc1q…`) addresses, a fresh address for every payment, fee presets with a custom option, send-max, and **Speed up** or **Cancel** for a payment that is taking too long. |
 | 🔵 **Cold vault** | A separate key that is double-locked: your password **and** a key file (a Fidelock key file, or a secret file that never changes such as an SSH *private* key; public keys are refused). Anyone can deposit; nothing leaves without both. |
 | 🗂 **One file, forever** | The wallet file never changes after it is created, so a copy you make today still works in ten years. |
 | 🖥 **Everywhere** | A native desktop app and command line for Linux, a Mac app, and the same app in any modern browser for Windows and Android (installable to the home screen and works offline). |
@@ -171,6 +171,8 @@ fidelock send bc1q… max --fee fast     # speed: fast, normal (default) or slow
 fidelock move to-vault 0.01            # live → vault
 fidelock move to-live 0.002 --keyfile /media/usb/fidelock-vault.fidekey
 fidelock history
+fidelock speedup 6bc46285              # pay a higher fee on a pending payment (id from history)
+fidelock cancel 6bc46285               # cancel a pending payment and get the coins back
 fidelock server https://my-node.local:3002/api   # use your own Esplora / mempool server
 fidelock gui                           # open the desktop app (--browser for a browser window)
 ```
