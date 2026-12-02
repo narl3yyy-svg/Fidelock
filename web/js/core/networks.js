@@ -2,7 +2,7 @@
 
 import { concat } from './bytes.js';
 import { hash160 } from './hash.js';
-import { encodeSegwit, decodeSegwit, base58CheckDecode } from './encoding.js';
+import { encodeSegwit, decodeSegwit, base58CheckDecode, base58CheckEncode } from './encoding.js';
 
 export const NETWORKS = {
   mainnet: {
@@ -60,4 +60,17 @@ export function addressToScript(address, net) {
 
 export function isValidAddress(address, net) {
   try { addressToScript(address, net); return true; } catch { return false; }
+}
+
+// The address for a standard output script, or null for any other script.
+export function scriptToAddress(script, net) {
+  const s = script;
+  if (s.length >= 4 && s.length <= 42 && (s[0] === 0x00 || (s[0] >= 0x51 && s[0] <= 0x60)) && s[1] === s.length - 2 && s[1] >= 2 && s[1] <= 40) {
+    const version = s[0] === 0 ? 0 : s[0] - 0x50;
+    if (version === 0 && s[1] !== 20 && s[1] !== 32) return null;
+    return encodeSegwit(net.hrp, version, s.subarray(2));
+  }
+  if (s.length === 25 && s[0] === 0x76 && s[1] === 0xa9 && s[2] === 0x14 && s[23] === 0x88 && s[24] === 0xac) return base58CheckEncode(concat(Uint8Array.of(net.p2pkh), s.subarray(3, 23)));
+  if (s.length === 23 && s[0] === 0xa9 && s[1] === 0x14 && s[22] === 0x87) return base58CheckEncode(concat(Uint8Array.of(net.p2sh), s.subarray(2, 22)));
+  return null;
 }

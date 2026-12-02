@@ -184,3 +184,18 @@ def is_valid_address(address, net):
         return True
     except ValueError:
         return False
+
+
+def script_to_address(script, net):
+    """The address for a standard output script, or None for any other script."""
+    s = bytes(script)
+    if 4 <= len(s) <= 42 and (s[0] == 0 or 0x51 <= s[0] <= 0x60) and s[1] == len(s) - 2 and 2 <= s[1] <= 40:
+        version = 0 if s[0] == 0 else s[0] - 0x50
+        if version == 0 and s[1] not in (20, 32):
+            return None
+        return encode_segwit(net["hrp"], version, s[2:])
+    if len(s) == 25 and s[:3] == b"\x76\xa9\x14" and s[23:] == b"\x88\xac":
+        return base58check_encode(bytes([net["p2pkh"]]) + s[3:23])
+    if len(s) == 23 and s[:2] == b"\xa9\x14" and s[22] == 0x87:
+        return base58check_encode(bytes([net["p2sh"]]) + s[2:22])
+    return None

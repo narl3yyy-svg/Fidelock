@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.0
+
+* **Offline (air-gapped) signing for the cold vault.** On the review screen of a vault
+  payment, choose *Sign on an offline computer instead*: Fidelock saves an unsigned payment
+  file. On a computer that is never online, Settings → Offline signing → *Sign a payment
+  file* shows where every coin goes, checks that change really comes back to your vault,
+  and signs with your password and key file. Back on your everyday computer, *Send a signed
+  payment file* checks every signature and sends it. Your key file never touches an online
+  computer. Works for sends, moves to the live wallet, speed-ups and cancels.
+* Payment files are standard PSBTs (BIP174), checked against the official BIP174 test
+  vectors, and the web app and the command line read and write exactly the same bytes.
+* **Command line:** `--offline FILE` on `send`, `move`, `speedup` and `cancel`, and the new
+  `fidelock sign` (needs no network) and `fidelock broadcast`.
+
 ## 1.1.0
 
 * **Check your backup copies.** Settings → Backup → *Check your backup copies* checks a copy

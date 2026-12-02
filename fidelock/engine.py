@@ -2,9 +2,10 @@
 
 import time
 
-from .bip32 import from_seed, from_public, derive_path, derive_child, neuter
-from .encoding import p2wpkh_address, p2wpkh_script, address_to_script
-from .tx import build_transaction, build_replacement, sign_transaction, estimate_vsize
+from .bip32 import from_seed, from_public, derive_path, derive_child, neuter, fingerprint
+from .encoding import p2wpkh_address, p2wpkh_script, address_to_script, script_to_address
+from .tx import build_transaction, build_replacement, sign_transaction, estimate_vsize, verify_input_signature
+from .psbt import is_signed, extract_transaction, psbt_txid
 from .walletfile import account_path, unlock_vault
 
 GAP = {0: 20, 1: 10}
@@ -266,3 +267,101 @@ class Engine:
 
     def broadcast(self, signed):
         return self.esplora.broadcast(signed["hex"], signed["txid"])
+
+    # ---------- offline signing (payment files, BIP174) ----------
+    def account_fingerprints(self):
+        return {"live": fingerprint(self.live.node), "vault": fingerprint(self.vault.node)}
+
+    def _own_key_by_script(self, script):
+        for acct in (self.live, self.vault):
+            for k in acct.cache.values():
+                if k["script"] == script:
+                    return {"account": acct.name, **k}
+        return None
+
+    def export_psbt(self, plan):
+        """An unsigned payment file for a plan, to be signed on an offline computer."""
+        fp = self.account_fingerprints()
+        outputs = []
+        for o in plan["tx"]["outputs"]:
+            k = self._own_key_by_script(o["script"])
+            outputs.append({"derivations": [{"pubkey": k["pubkey"], "fingerprint": fp[k["account"]], "path": [k["chain"], k["index"]]}] if k else [],
+                            "unknown": []})
+        return {
+            "tx": {"version": plan["tx"]["version"], "locktime": plan["tx"]["locktime"],
+                   "inputs": [{"txid": i["txid"], "vout": i["vout"], "sequence": i["sequence"]} for i in plan["tx"]["inputs"]],
+                   "outputs": [{"script": o["script"], "value": o["value"]} for o in plan["tx"]["outputs"]]},
+            "inputs": [{"utxo": {"value": i["value"], "script": p2wpkh_script(i["pubkey"])},
+                        "derivations": [{"pubkey": i["pubkey"], "fingerprint": fp[plan["from"]], "path": list(i["path"])}],
+                        "final_witness": None, "unknown": []} for i in plan["tx"]["inputs"]],
+            "outputs": outputs, "global_unknown": [],
+        }
+
+    def inspect_psbt(self, p):
+        """Checks a payment file against this wallet and describes it. Raises if any coin
+        is not this wallet's, or an output falsely claims to come back to it."""
+        fp = self.account_fingerprints()
+
+        def account_of(d):
+            return "vault" if d["fingerprint"] == fp["vault"] else "live" if d["fingerprint"] == fp["live"] else None
+
+        def key_at(account, path):
+            if len(path) == 2 and path[0] in (0, 1) and path[1] < 0x80000000:
+                return self.account(account).key(path[0], path[1])
+            return None
+        frm, in_total, input_keys = None, 0, []
+        for inp in p["inputs"]:
+            d = next((x for x in inp["derivations"] if account_of(x)), None)
+            account = account_of(d) if d else None
+            k = key_at(account, d["path"]) if account else None
+            if not k or not inp.get("utxo") or k["pubkey"] != d["pubkey"] or k["script"] != inp["utxo"]["script"]:
+                raise ValueError("This payment file spends coins that are not in this wallet. It may be for another wallet, or it has been changed.")
+            if frm and frm != account:
+                raise ValueError("This payment file spends coins from both accounts, which Fidelock never does.")
+            frm = account
+            in_total += inp["utxo"]["value"]
+            input_keys.append({"pubkey": k["pubkey"], "path": [k["chain"], k["index"]]})
+        outputs = []
+        for o, meta in zip(p["tx"]["outputs"], p["outputs"]):
+            d = next((x for x in meta["derivations"] if account_of(x)), None)
+            mine = None
+            if d:
+                k = key_at(account_of(d), d["path"])
+                if not k or k["script"] != o["script"]:
+                    raise ValueError("This payment file says an output comes back to this wallet, but it does not. Do not sign it.")
+                mine = account_of(d)
+            outputs.append({"value": o["value"], "script": o["script"], "address": script_to_address(o["script"], self.net), "mine": mine})
+        fee = in_total - sum(o["value"] for o in outputs)
+        if fee < 0:
+            raise ValueError("This payment file pays out more than it spends. It is damaged.")
+        external = [o for o in outputs if not o["mine"]]
+        moved = [o for o in outputs if o["mine"] and o["mine"] != frm]
+        return {"from": frm, "outputs": outputs, "fee": fee, "in_total": in_total, "input_keys": input_keys,
+                "txid": psbt_txid(p), "signed": is_signed(p),
+                "vsize": estimate_vsize(len(p["tx"]["inputs"]), [o["script"] for o in p["tx"]["outputs"]]),
+                "to": external[0]["address"] if external else moved[0]["mine"] if moved else frm,
+                "amount": sum(o["value"] for o in (external or moved))}
+
+    def sign_psbt(self, p, wallet_file, live, password, keyfile):
+        """Signs a payment file (on the offline computer). Returns (signed psbt, txid)."""
+        info = self.inspect_psbt(p)
+        if info["signed"]:
+            raise ValueError("This payment file is already signed. Send it from your online computer.")
+        tx = {**p["tx"], "inputs": [{**i, "value": p["inputs"][n]["utxo"]["value"], **info["input_keys"][n]} for n, i in enumerate(p["tx"]["inputs"])],
+              "outputs": [dict(o) for o in p["tx"]["outputs"]]}
+        plan = {"from": info["from"], "tx": tx}
+        signed = self.sign_vault(plan, wallet_file, live, password, keyfile) if info["from"] == "vault" else self.sign_live(plan)
+        out = {**p, "inputs": [{**inp, "final_witness": tx["inputs"][n]["witness"]} for n, inp in enumerate(p["inputs"])]}
+        return out, signed["txid"]
+
+    def check_signed_psbt(self, p):
+        """Checks a signed payment file (on the online computer) and returns the
+        description plus the transaction to send."""
+        info = self.inspect_psbt(p)
+        ex = extract_transaction(p)
+        for n, inp in enumerate(ex["tx"]["inputs"]):
+            w = inp["witness"]
+            if len(w) != 2 or p2wpkh_script(w[1]) != p["inputs"][n]["utxo"]["script"] or not verify_input_signature(ex["tx"], n):
+                raise ValueError("A signature in this payment file is not valid. Sign it again on your offline computer.")
+        return {**info, "hex": ex["hex"], "txid": ex["txid"], "vsize": ex["vsize"]}
+

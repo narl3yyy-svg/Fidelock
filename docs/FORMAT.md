@@ -130,6 +130,23 @@ material = SHA-256("fidelock-keyfile-v1:" || every byte of the file)
 
 Such a file must never change, not by a single byte.
 
+## Payment files (offline signing)
+
+Payment files are standard PSBTs (BIP174, version 0), binary or base64. Fidelock writes:
+
+* **Global:** `PSBT_GLOBAL_UNSIGNED_TX`.
+* **Each input:** `PSBT_IN_WITNESS_UTXO` (the coin's amount and P2WPKH script) and
+  `PSBT_IN_BIP32_DERIVATION` (public key, key origin).
+* **Each output that comes back to this wallet:** `PSBT_OUT_BIP32_DERIVATION`.
+* **After signing:** `PSBT_IN_FINAL_SCRIPTWITNESS` (`[signature, public key]`).
+
+Key origins use the fingerprint of the **account** key (`m/84'/c'/0'` of the live or vault
+seed), not the master key, followed by the two unhardened steps `chain/index`. The online
+computer only holds the vault's account public key, so it cannot know the master
+fingerprint. The offline signer derives both account keys, matches the fingerprint, checks
+that every input's key and script and every claimed change output really belong to the
+wallet, and refuses the file otherwise. Unknown fields are kept unchanged.
+
 ## Recovering without Fidelock
 
 With the wallet file, the passwords and the key file, anyone can follow this document with

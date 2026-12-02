@@ -226,6 +226,15 @@ export function signTransaction(tx, getPrivateKey) {
   return { hex: bytesToHex(serialize(tx, true)), txid: txid(tx), vsize: vsizeOf(tx) };
 }
 
+// Checks the signature of a P2WPKH input whose witness is [signature, public key].
+// The input must carry its value. The caller checks the key matches the coin's script.
+export function verifyInputSignature(tx, index) {
+  const inp = tx.inputs[index];
+  const w = inp.witness;
+  if (!w || w.length !== 2 || w[1].length !== 33 || !Number.isSafeInteger(inp.value)) return false;
+  return verifyDER(w[0], sighashSegwitV0(tx, index, p2wpkhScriptCode(w[1]), inp.value), w[1]);
+}
+
 export function vsizeOf(tx) {
   const base = serialize(tx, false).length;
   const full = serialize(tx, true).length;

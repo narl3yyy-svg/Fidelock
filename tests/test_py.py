@@ -24,6 +24,7 @@ from fidelock import bip32 as K  # noqa: E402
 from fidelock import tx as T  # noqa: E402
 from fidelock import walletfile as W  # noqa: E402
 from fidelock import engine as G  # noqa: E402
+from fidelock import psbt as PS  # noqa: E402
 
 V = json.load(open(os.path.join(HERE, "vectors.json"), encoding="utf-8"))
 bx = bytes.fromhex
@@ -387,6 +388,62 @@ def engine_speed_up_and_cancel():
     eng.sign_vault(upm, f, live, "vault password 2", mat)
 
 
+
+@test
+def payment_file_vectors():
+    cases = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "psbt_vectors.json")))["cases"]
+    n = 0
+    for c in cases:
+        try:
+            p = PS.decode_psbt(bytes.fromhex(c["hex"]))
+        except ValueError as e:
+            assert not c["valid"] or "no inputs" in str(e), c["case"] + ": " + str(e)
+            continue
+        assert c["valid"], "should be rejected: " + c["case"]
+        again = PS.encode_psbt(p)
+        eq(len(again), len(c["hex"]) // 2, c["case"])
+        eq(PS.decode_psbt(again), p, "nothing lost: " + c["case"])
+        n += 1
+    eq(n, 12)
+
+
+def _offline_pair():
+    f, mat, live = WALLET["f"], WALLET["mat"], WALLET["live"]
+    chain = FakeChain()
+    online = G.Engine(live.net, live.live_seed, live.vault_pub, chain)
+    chain.fund(online.vault.key(0, 0)["address"], 400000)
+    chain.fund(online.vault.key(0, 3)["address"], 90000)
+    online.sync()
+    offline = G.Engine(live.net, live.live_seed, live.vault_pub, None)
+    return f, mat, live, online, offline
+
+
+@test
+def offline_signing_round_trip():
+    f, mat, live, online, offline = _offline_pair()
+    out = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+    plan = online.plan("vault", out, 420000, 2)
+    file = PS.encode_psbt(online.export_psbt(plan))
+    p = PS.decode_psbt(file)
+    info = offline.inspect_psbt(p)
+    eq((info["from"], info["to"], info["amount"], info["fee"], info["signed"]), ("vault", out, 420000, plan["fee"], False))
+    raises(lambda: offline.sign_psbt(p, f, live, "vault password 2", W.make_keyfile()[1]), "not the key file")
+    signed, txid = offline.sign_psbt(p, f, live, "vault password 2", mat)
+    done = online.check_signed_psbt(PS.decode_psbt(PS.encode_psbt(signed)))
+    direct = online.sign_vault(plan, f, live, "vault password 2", mat)
+    eq(done["hex"], direct["hex"]); eq(txid, direct["txid"]); eq(PS.psbt_txid(p), direct["txid"])
+    raises(lambda: online.check_signed_psbt(PS.decode_psbt(file)), "not signed yet")
+    forged = PS.decode_psbt(PS.encode_psbt(signed))
+    forged["tx"]["outputs"][0]["value"] -= 1000
+    raises(lambda: online.check_signed_psbt(forged), "not valid")
+    liar = online.export_psbt(plan)
+    c = next(i for i, o in enumerate(liar["outputs"]) if o["derivations"])
+    o = next(i for i, o in enumerate(liar["outputs"]) if not o["derivations"])
+    liar["outputs"][o]["derivations"] = [dict(liar["outputs"][c]["derivations"][0])]
+    raises(lambda: offline.inspect_psbt(PS.decode_psbt(PS.encode_psbt(liar))), "does not")
+    move = online.plan("vault", "live", 100000, 1)
+    eq(offline.inspect_psbt(online.export_psbt(move))["to"], "live")
+
 def cross(d):
     @test
     def opens_wallet_made_by_web_app():
@@ -400,6 +457,19 @@ def cross(d):
         eq(eng.vault.key(0, 0)["address"], exp["vault0"])
 
     @test
+    def signs_payment_file_from_web_app():
+        f = W.parse_wallet_file(open(os.path.join(d, "js-wallet.fidelock")).read())
+        live = W.unlock_live(f, "live password 1")
+        mat = W.keyfile_material(open(os.path.join(d, "js-keyfile.fidekey"), "rb").read())
+        exp = json.load(open(os.path.join(d, "js-expected.json")))
+        raw = open(os.path.join(d, "js-unsigned.psbt"), "rb").read()
+        eq(PS.encode_psbt(PS.decode_psbt(raw)), raw, "same bytes from both encoders")
+        eng = G.Engine(live.net, live.live_seed, live.vault_pub, None)
+        signed, txid = eng.sign_psbt(PS.decode_psbt(raw), f, live, "vault password 2", mat)
+        eq(PS.extract_transaction(signed)["hex"], exp["signed_hex"]); eq(txid, exp["txid"])
+        open(os.path.join(d, "py-signed.psbt"), "wb").write(PS.encode_psbt(signed))
+
+    @test
     def writes_wallet_for_web_app():
         text, mat = W.make_keyfile()
         f = W.create_wallet("testnet", "python password", "python vault pw", mat, iterations=100000)
@@ -407,7 +477,14 @@ def cross(d):
         open(os.path.join(d, "py-keyfile.fidekey"), "w").write(text)
         live = W.unlock_live(f, "python password")
         eng = G.Engine(live.net, live.live_seed, live.vault_pub, FakeChain())
-        json.dump({"live0": eng.live.key(0, 0)["address"], "vault0": eng.vault.key(0, 0)["address"]}, open(os.path.join(d, "py-expected.json"), "w"))
+        eng.esplora.fund(eng.vault.key(0, 0)["address"], 300000)
+        eng.esplora.fund(eng.vault.key(0, 1)["address"], 80000)
+        eng.sync()
+        plan = eng.plan("vault", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 330000, 3)
+        open(os.path.join(d, "py-unsigned.psbt"), "wb").write(PS.encode_psbt(eng.export_psbt(plan)))
+        direct = eng.sign_vault(plan, f, live, "python vault pw", mat)
+        json.dump({"live0": eng.live.key(0, 0)["address"], "vault0": eng.vault.key(0, 0)["address"], "signed_hex": direct["hex"]},
+                  open(os.path.join(d, "py-expected.json"), "w"))
 
 
 if "--cross" in sys.argv:

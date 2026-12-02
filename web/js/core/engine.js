@@ -1,10 +1,11 @@
 // Wallet engine: finds addresses in use, adds up balances, builds and signs payments
 // for the live wallet and the cold vault. Used by the web app and the desktop app.
 
-import { bytesToHex, hexToBytes, wipe } from './bytes.js';
-import { fromSeed, fromPublic, derivePath, deriveChild, neuter } from './bip32.js';
-import { p2wpkhAddress, p2wpkhScript, addressToScript } from './networks.js';
-import { buildTransaction, buildReplacement, signTransaction, estimateVsize } from './tx.js';
+import { bytesToHex, hexToBytes, wipe, equalBytes } from './bytes.js';
+import { fromSeed, fromPublic, derivePath, deriveChild, neuter, fingerprint } from './bip32.js';
+import { p2wpkhAddress, p2wpkhScript, addressToScript, scriptToAddress } from './networks.js';
+import { buildTransaction, buildReplacement, signTransaction, estimateVsize, verifyInputSignature } from './tx.js';
+import { isSigned, extractTransaction, psbtTxid } from './psbt.js';
 import { accountPath, unlockVault } from './walletfile.js';
 
 const GAP = { 0: 20, 1: 10 };  // receive chain, change chain (full scan)
@@ -260,6 +261,109 @@ export class Engine {
   }
 
   broadcast(signed) { return this.esplora.broadcast(signed.hex, signed.txid); }
+
+  // ---------- offline signing (payment files, BIP174) ----------
+  // Key origins in payment files use the account key's fingerprint and chain/index.
+  accountFingerprints() { return { live: fingerprint(this.live.node), vault: fingerprint(this.vault.node) }; }
+
+  _ownKeyByScript(script) {
+    for (const acct of [this.live, this.vault]) {
+      for (const k of acct.cache.values()) if (equalBytes(k.script, script)) return { account: acct.name, ...k };
+    }
+    return null;
+  }
+
+  // An unsigned payment file for a plan, to be signed on an offline computer.
+  exportPsbt(plan) {
+    const fp = this.accountFingerprints();
+    return {
+      tx: {
+        version: plan.tx.version, locktime: plan.tx.locktime,
+        inputs: plan.tx.inputs.map((i) => ({ txid: i.txid, vout: i.vout, sequence: i.sequence })),
+        outputs: plan.tx.outputs.map((o) => ({ script: o.script, value: o.value })),
+      },
+      inputs: plan.tx.inputs.map((i) => ({
+        utxo: { value: i.value, script: p2wpkhScript(i.pubkey) },
+        derivations: [{ pubkey: i.pubkey, fingerprint: fp[plan.from], path: i.path }], finalWitness: null, unknown: [],
+      })),
+      outputs: plan.tx.outputs.map((o) => {
+        const k = this._ownKeyByScript(o.script);
+        return { derivations: k ? [{ pubkey: k.pubkey, fingerprint: fp[k.account], path: [k.chain, k.index] }] : [], unknown: [] };
+      }),
+      globalUnknown: [],
+    };
+  }
+
+  // Checks a payment file against this wallet and describes it: which account pays,
+  // where every output goes (verifying the ones that claim to come back to this wallet),
+  // and the fee. Throws if any coin is not this wallet's.
+  inspectPsbt(p) {
+    const fp = this.accountFingerprints();
+    const accountOf = (d) => (equalBytes(d.fingerprint, fp.vault) ? 'vault' : equalBytes(d.fingerprint, fp.live) ? 'live' : null);
+    const keyAt = (account, path) => (path.length === 2 && (path[0] === 0 || path[0] === 1) && path[1] < 0x80000000 ? this.account(account).key(path[0], path[1]) : null);
+    let from = null, inTotal = 0;
+    const inputKeys = p.inputs.map((inp) => {
+      const d = inp.derivations.find((x) => accountOf(x));
+      const account = d && accountOf(d);
+      const k = account && keyAt(account, d.path);
+      if (!k || !inp.utxo || !equalBytes(k.pubkey, d.pubkey) || !equalBytes(k.script, inp.utxo.script)) {
+        throw new Error('This payment file spends coins that are not in this wallet. It may be for another wallet, or it has been changed.');
+      }
+      if (from && from !== account) throw new Error('This payment file spends coins from both accounts, which Fidelock never does.');
+      from = account;
+      inTotal += inp.utxo.value;
+      return { pubkey: k.pubkey, path: [k.chain, k.index] };
+    });
+    const outputs = p.tx.outputs.map((o, n) => {
+      const d = p.outputs[n].derivations.find((x) => accountOf(x));
+      let mine = null;
+      if (d) {
+        const k = keyAt(accountOf(d), d.path);
+        if (!k || !equalBytes(k.script, o.script)) throw new Error('This payment file says an output comes back to this wallet, but it does not. Do not sign it.');
+        mine = accountOf(d);
+      }
+      return { value: o.value, script: o.script, address: scriptToAddress(o.script, this.net), mine };
+    });
+    const outTotal = outputs.reduce((s, o) => s + o.value, 0);
+    const fee = inTotal - outTotal;
+    if (fee < 0) throw new Error('This payment file pays out more than it spends. It is damaged.');
+    const external = outputs.filter((o) => !o.mine);
+    const moved = outputs.filter((o) => o.mine && o.mine !== from);
+    return {
+      from, outputs, fee, inTotal, inputKeys, txid: psbtTxid(p), signed: isSigned(p),
+      vsize: estimateVsize(p.tx.inputs.length, p.tx.outputs.map((o) => o.script)),
+      to: external.length ? external[0].address : moved.length ? moved[0].mine : from,
+      amount: external.length ? external.reduce((s, o) => s + o.value, 0) : moved.reduce((s, o) => s + o.value, 0),
+    };
+  }
+
+  // Signs a payment file (on the offline computer). The vault needs the password and key file.
+  async signPsbt(p, file, liveUnlocked, password, keyfile) {
+    const info = this.inspectPsbt(p);
+    if (info.signed) throw new Error('This payment file is already signed. Send it from your online computer.');
+    const tx = {
+      ...p.tx,
+      inputs: p.tx.inputs.map((i, n) => ({ ...i, value: p.inputs[n].utxo.value, ...info.inputKeys[n] })),
+      outputs: p.tx.outputs.map((o) => ({ ...o })),
+    };
+    const plan = { from: info.from, tx };
+    const signed = info.from === 'vault' ? await this.signVault(plan, file, liveUnlocked, password, keyfile) : this.signLive(plan);
+    return { psbt: { ...p, inputs: p.inputs.map((inp, n) => ({ ...inp, finalWitness: tx.inputs[n].witness })) }, txid: signed.txid };
+  }
+
+  // Checks a signed payment file (on the online computer): every coin is this wallet's
+  // and every signature is valid. Returns the description plus the transaction to send.
+  checkSignedPsbt(p) {
+    const info = this.inspectPsbt(p);
+    const ex = extractTransaction(p);
+    ex.tx.inputs.forEach((inp, n) => {
+      const pub = inp.witness[1];
+      if (!pub || !equalBytes(p2wpkhScript(pub), p.inputs[n].utxo.script) || !verifyInputSignature(ex.tx, n)) {
+        throw new Error('A signature in this payment file is not valid. Sign it again on your offline computer.');
+      }
+    });
+    return { ...info, hex: ex.hex, txid: ex.txid, vsize: ex.vsize };
+  }
 }
 
 export { bytesToHex };

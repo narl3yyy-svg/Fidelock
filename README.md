@@ -144,10 +144,31 @@ file, and when you move coins out, it is decrypted on the computer you are using
 | Someone copies your wallet file | ✅ Yes: it needs your password **and** the key file |
 | Someone learns your password | ✅ Yes: it still needs the key file |
 | Your laptop is stolen, key file is elsewhere | ✅ Yes |
-| Malware controls your computer while you move coins out of the vault | ❌ No |
+| Malware controls your computer while you move coins out of the vault on it | ❌ No |
+| Malware controls your everyday computer, and you sign on an [offline computer](#offline-signing) | ✅ Yes: the key file never touches the infected computer, and any change to the payment shows on the offline screen |
 
-So keep the key file off the computer, and move coins out of the vault rarely. For savings
-you could not afford to lose, a dedicated offline signing device is stronger.
+So keep the key file off the computer, and move coins out of the vault rarely. For larger
+savings, use offline signing.
+
+### Offline signing
+
+You can sign cold vault payments on a computer that is **never connected to the internet**
+(an old laptop with networking turned off is enough). Your key file then never touches an
+online computer.
+
+1. **Everyday computer:** Send or Move from the cold vault, and on the review screen choose
+   *Sign on an offline computer instead*. Fidelock saves an unsigned payment file
+   (`fidelock-unsigned-….psbt`). It cannot move coins on its own. Copy it to a USB stick.
+2. **Offline computer** (Fidelock installed, with a copy of your wallet file): Settings →
+   Offline signing → *Sign a payment file*. Fidelock shows where every coin goes, checks
+   that change really comes back to your vault, and signs with your password and key file.
+   It saves `fidelock-signed-….psbt`.
+3. **Everyday computer:** Settings → Offline signing → *Send a signed payment file*.
+   Fidelock checks every signature and sends it.
+
+Command line: `fidelock move to-live 0.01 --offline unsigned.psbt` (or `send … --from vault
+--offline …`), then `fidelock sign unsigned.psbt --keyfile …` on the offline computer, then
+`fidelock broadcast signed.psbt`. Payment files are standard PSBTs (BIP174).
 
 ## Backups
 
@@ -190,6 +211,9 @@ fidelock move to-live 0.002 --keyfile /media/usb/fidelock-vault.fidekey
 fidelock history
 fidelock speedup 6bc46285              # pay a higher fee on a pending payment (id from history)
 fidelock cancel 6bc46285               # cancel a pending payment and get the coins back
+fidelock move to-live 0.01 --offline /media/usb/unsigned.psbt   # sign on an offline computer…
+fidelock sign /media/usb/unsigned.psbt --keyfile /media/usb2/fidelock-vault.fidekey  # …there…
+fidelock broadcast /media/usb/signed.psbt                         # …and send it back here
 fidelock server https://my-node.local:3002/api   # use your own Esplora / mempool server
 fidelock gui                           # open the desktop app (--browser for a browser window)
 ```
@@ -210,10 +234,10 @@ set it under Settings → *Blockchain server* or with `fidelock server <url>`.
 tests/run_all.sh
 ```
 
-Runs the JavaScript and Python test suites (official BIP32, BIP84, BIP143, RFC 6979
+Runs the JavaScript and Python test suites (official BIP32, BIP84, BIP143, BIP174, RFC 6979
 and XChaCha20-Poly1305 vectors, plus cross-checks against
 OpenSSL), the whole wallet against a simulated blockchain, and both directions of
-wallet-file compatibility between the web app and the command line. Needs `node` and
+wallet-file and payment-file compatibility between the web app and the command line. Needs `node` and
 `python3`. Only the tests use Node; the app itself never does.
 
 ## Project layout

@@ -223,3 +223,5 @@ video.scan { width: 100%; border-radius: 16px; background: #000; }
 .footer button { background: none; border: none; color: var(--text-3); cursor: pointer; text-decoration: underline; font-size: 12px; }
 details > summary { cursor: pointer; }
 .warn-text { color: var(--warn); }
+.howto { margin: 0; padding-left: 22px; line-height: 1.55; }
+.howto li { margin-bottom: 6px; }

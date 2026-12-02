@@ -23,6 +23,7 @@ const W = await core('walletfile.js');
 const G = await core('engine.js');
 const Q = await core('qr.js');
 const PR = await core('price.js');
+const PS = await core('psbt.js');
 const { bytesToHex: hx, hexToBytes: bx, randomBytes, utf8 } = B;
 
 let passed = 0, failed = 0;
@@ -400,6 +401,96 @@ await test('engine: speed up and cancel pending payments', async () => {
   await eng.signVault(upm, wallet, live, 'vault password 2', keyfile.material);
 });
 
+const canon = (p) => JSON.stringify(p, (k, v) => (v instanceof Uint8Array ? hx(v) : v));
+await test('payment files: BIP174 test vectors', () => {
+  const PV = JSON.parse(fs.readFileSync(path.join(here, 'psbt_vectors.json'), 'utf8'));
+  let n = 0;
+  for (const c of PV.cases) {
+    let p = null;
+    try { p = PS.decodePsbt(bx(c.hex)); } catch (e) { if (c.valid) ok(/no inputs/.test(e.message), c.case + ': ' + e.message); continue; }
+    ok(c.valid, 'should be rejected: ' + c.case);
+    const again = PS.encodePsbt(p);
+    eq(again.length, c.hex.length / 2, c.case);
+    eq(canon(PS.decodePsbt(again)), canon(p), 'nothing lost: ' + c.case);
+    n++;
+  }
+  eq(n, 12, 'valid vectors read');
+  // base64 text works too
+  eq(canon(PS.decodePsbt(new TextEncoder().encode(B.toBase64(bx(PV.cases[20].hex))))), canon(PS.decodePsbt(bx(PV.cases[20].hex))));
+});
+
+// A funded engine for the offline-signing tests, plus a second engine from the same
+// wallet file with no blockchain access, standing in for the offline computer.
+async function offlinePair() {
+  const live = await W.unlockLive(wallet, 'live password 1');
+  const chain = new FakeChain();
+  const online = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: chain });
+  chain.fund(online.vault.key(0, 0).address, 400000);
+  chain.fund(online.vault.key(0, 3).address, 90000);
+  chain.fund(online.live.key(0, 0).address, 50000);
+  await online.sync();
+  const offline = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: null });
+  return { live, chain, online, offline };
+}
+const OUTSIDE = 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx';
+
+await test('offline signing: vault payment round trip', async () => {
+  const { live, online, offline } = await offlinePair();
+  const plan = await online.plan({ from: 'vault', to: OUTSIDE, amount: 420000, feeRate: 2 });
+  const file = PS.encodePsbt(online.exportPsbt(plan));
+  // offline computer: read, describe, sign
+  const p = PS.decodePsbt(file);
+  const info = offline.inspectPsbt(p);
+  eq(info.from, 'vault'); eq(info.to, OUTSIDE); eq(info.amount, 420000); eq(info.fee, plan.fee); eq(info.signed, false);
+  eq(info.outputs.filter((o) => o.mine === 'vault').length, 1, 'change recognised as the vault');
+  await throws(() => offline.signPsbt(p, wallet, live, 'vault password 2', W.makeKeyfile().material), /not the key file/);
+  const { psbt: signedPsbt, txid } = await offline.signPsbt(p, wallet, live, 'vault password 2', keyfile.material);
+  const signedFile = PS.encodePsbt(signedPsbt);
+  // online computer: check and send; identical to signing on the online computer
+  const done = online.checkSignedPsbt(PS.decodePsbt(signedFile));
+  const direct = await online.signVault(plan, wallet, live, 'vault password 2', keyfile.material);
+  eq(done.hex, direct.hex, 'same transaction as signing online'); eq(done.txid, direct.txid); eq(txid, direct.txid);
+  eq(PS.psbtTxid(p), direct.txid, 'id known before signing');
+  await throws(() => offline.signPsbt(PS.decodePsbt(signedFile), wallet, live, 'vault password 2', keyfile.material), /already signed/);
+  await throws(() => online.checkSignedPsbt(PS.decodePsbt(file)), /not signed yet/);
+});
+
+await test('offline signing: moves, speed-ups and changed files', async () => {
+  const { live, online, offline, chain: pairChain } = await offlinePair();
+  // vault -> live: the destination is recognised as the live wallet
+  const move = await online.plan({ from: 'vault', to: 'live', amount: 100000, feeRate: 1 });
+  const info = offline.inspectPsbt(PS.decodePsbt(PS.encodePsbt(online.exportPsbt(move))));
+  eq(info.to, 'live'); eq(info.amount, 100000);
+  // a pending vault move can be sped up through a payment file as well
+  const sMove = await online.signVault(move, wallet, live, 'vault password 2', keyfile.material);
+  pairChain.pend(sMove, move);
+  await online.sync();
+  const up = await online.planReplacement({ txid: sMove.txid, feeRate: 6 });
+  const upFile = PS.decodePsbt(PS.encodePsbt(online.exportPsbt(up)));
+  const upInfo = offline.inspectPsbt(upFile);
+  eq(upInfo.to, 'live'); eq(upInfo.amount, 100000); eq(upInfo.fee, up.fee);
+  const { psbt: upSigned } = await offline.signPsbt(upFile, wallet, live, 'vault password 2', keyfile.material);
+  eq(online.checkSignedPsbt(PS.decodePsbt(PS.encodePsbt(upSigned))).hex, (await online.signVault(up, wallet, live, 'vault password 2', keyfile.material)).hex);
+  // a changed amount breaks the signature
+  const plan = await online.plan({ from: 'vault', to: OUTSIDE, amount: 50000, feeRate: 1 });
+  const { psbt: signedPsbt } = await offline.signPsbt(PS.decodePsbt(PS.encodePsbt(online.exportPsbt(plan))), wallet, live, 'vault password 2', keyfile.material);
+  const forged = PS.decodePsbt(PS.encodePsbt(signedPsbt));
+  forged.tx.outputs[0].value -= 1000;
+  await throws(() => online.checkSignedPsbt(forged), /not valid/);
+  // a false claim that an output comes back to this wallet is caught before signing
+  const liar = online.exportPsbt(plan);
+  const change = liar.outputs.findIndex((o) => o.derivations.length);
+  const other = liar.outputs.findIndex((o) => !o.derivations.length);
+  liar.outputs[other].derivations = [{ ...liar.outputs[change].derivations[0] }];
+  await throws(() => offline.inspectPsbt(PS.decodePsbt(PS.encodePsbt(liar))), /does not/);
+  // another wallet cannot sign it
+  const kf2 = W.makeKeyfile();
+  const w2 = await W.createWallet({ network: 'signet', password: 'other password 1', vaultPassword: 'other password 1', keyfile: kf2.material, iterations: KDF_FAST });
+  const l2 = await W.unlockLive(w2, 'other password 1');
+  const stranger = new G.Engine({ net: l2.net, liveSeed: l2.liveSeed, vaultPub: l2.vaultPub, esplora: null });
+  await throws(() => stranger.inspectPsbt(PS.decodePsbt(PS.encodePsbt(online.exportPsbt(plan)))), /not in this wallet/);
+});
+
 // Write a wallet for the Python cross-check (tests/test_py.py reads it).
 if (process.argv.includes('--export')) {
   const out = path.join(process.argv[process.argv.indexOf('--export') + 1]);
@@ -408,8 +499,15 @@ if (process.argv.includes('--export')) {
   fs.writeFileSync(path.join(out, 'js-keyfile.fidekey'), keyfile.text);
   const live = await W.unlockLive(wallet, 'live password 1');
   const eng = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: new FakeChain() });
+  // An unsigned vault payment for Python to sign, and what the signed one must be.
+  const { live: l1, online } = await offlinePair();
+  const plan = await online.plan({ from: 'vault', to: OUTSIDE, amount: 420000, feeRate: 2 });
+  const unsigned = PS.encodePsbt(online.exportPsbt(plan));
+  fs.writeFileSync(path.join(out, 'js-unsigned.psbt'), unsigned);
+  const direct = await online.signVault(plan, wallet, l1, 'vault password 2', keyfile.material);
   fs.writeFileSync(path.join(out, 'js-expected.json'), JSON.stringify({
     live0: eng.live.key(0, 0).address, live_change0: eng.live.key(1, 0).address, vault0: eng.vault.key(0, 0).address,
+    signed_hex: direct.hex, txid: direct.txid,
   }));
 }
 
@@ -424,6 +522,25 @@ if (process.argv.includes('--import')) {
     const exp = JSON.parse(fs.readFileSync(path.join(dir, 'py-expected.json'), 'utf8'));
     const eng = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: null });
     eq(eng.live.key(0, 0).address, exp.live0); eq(eng.vault.key(0, 0).address, exp.vault0);
+  });
+  await test('payment files from the Python app', async () => {
+    // Python signed the web app's payment file: the web app accepts it unchanged.
+    const jsWallet = W.parseWalletFile(fs.readFileSync(path.join(dir, 'js-wallet.fidelock'), 'utf8'));
+    const live = await W.unlockLive(jsWallet, 'live password 1');
+    const eng = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: null });
+    const expJs = JSON.parse(fs.readFileSync(path.join(dir, 'js-expected.json'), 'utf8'));
+    const checked = eng.checkSignedPsbt(PS.decodePsbt(fs.readFileSync(path.join(dir, 'py-signed.psbt'))));
+    eq(checked.hex, expJs.signed_hex); eq(checked.txid, expJs.txid);
+    // The web app signs Python's payment file exactly as Python would.
+    const f = W.parseWalletFile(fs.readFileSync(path.join(dir, 'py-wallet.fidelock'), 'utf8'));
+    const pl = await W.unlockLive(f, 'python password');
+    const mat = W.keyfileMaterial(fs.readFileSync(path.join(dir, 'py-keyfile.fidekey')));
+    const peng = new G.Engine({ net: pl.net, liveSeed: pl.liveSeed, vaultPub: pl.vaultPub, esplora: null });
+    const raw = fs.readFileSync(path.join(dir, 'py-unsigned.psbt'));
+    eq(hx(PS.encodePsbt(PS.decodePsbt(raw))), hx(raw), 'same bytes from both encoders');
+    const { psbt } = await peng.signPsbt(PS.decodePsbt(raw), f, pl, 'python vault pw', mat);
+    const exp = JSON.parse(fs.readFileSync(path.join(dir, 'py-expected.json'), 'utf8'));
+    eq(PS.extractTransaction(psbt).hex, exp.signed_hex);
   });
 }
 

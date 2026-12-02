@@ -11,6 +11,7 @@ from .encoding import get_network, is_valid_address
 from .esplora import Esplora
 from .price import fetch_usd_price, format_usd
 from .engine import Engine
+from .psbt import decode_psbt, encode_psbt
 from .store import wallet_path, read_text, atomic_write, set_aside, load_prefs, save_prefs, copy_verified, data_dir
 from .walletfile import (create_wallet, parse_wallet_file, serialize_wallet_file, unlock_live, make_keyfile,
                          keyfile_material, new_keyfile_material, WrongSecretError, MIN_PASSWORD)
@@ -275,6 +276,24 @@ def _review_and_send(ctx, eng, plan, keyfile_path=None):
     if rate > 150:
         print(orange("  This network fee is unusually high right now. Use --fee normal or --fee slow unless you need it fast."))
     print()
+    offline = getattr(ctx.args, "offline", None)
+    if offline:
+        if plan["from"] != "vault":
+            raise Fail("--offline is for payments from the cold vault.")
+        path = os.path.expanduser(offline)
+        p = eng.export_psbt(plan)
+        try:
+            with open(path, "wb") as fh:
+                fh.write(encode_psbt(p))
+        except OSError as e:
+            raise Fail(f"Cannot write {offline}: {e.strerror}")
+        print(green("Payment file saved: ") + path)
+        print("It is not signed, so on its own it cannot move any coins. Next:")
+        print("  1. Copy it to a USB stick.")
+        print("  2. On your offline computer: fidelock sign <file> --keyfile <key file>")
+        print("     (or the app: Settings → Offline signing → Sign a payment file)")
+        print("  3. Back here: fidelock broadcast <signed file>")
+        return
     question = "Cancel this payment?" if plan.get("cancel") else "Speed up this payment?" if plan.get("replaces") else "Send this transaction?"
     if not ctx.args.yes and not confirm(question):
         print("Cancelled. Nothing was sent.")
@@ -318,6 +337,89 @@ def cmd_speedup(ctx, a, cancel=False):
 
 def cmd_cancel(ctx, a):
     cmd_speedup(ctx, a, cancel=True)
+
+
+def _read_payment_file(path):
+    try:
+        with open(os.path.expanduser(path), "rb") as fh:
+            return decode_psbt(fh.read())
+    except OSError as e:
+        raise Fail(f"Cannot read {path}: {e.strerror}")
+
+
+def _print_payment(info, usd=lambda n: ""):
+    name = {"live": "live wallet", "vault": "cold vault"}
+    print()
+    print(f"  From    {'Cold vault' if info['from'] == 'vault' else 'Live wallet'}")
+    for o in info["outputs"]:
+        if o["mine"]:
+            label = f"back to your {name[o['mine']]} (change)" if o["mine"] == info["from"] else f"your {name[o['mine']]}"
+            print(f"  To      {label}: {sats(o['value'])}{usd(o['value'])}")
+        else:
+            a = o["address"] or "a non-standard output"
+            head = a[:-4]
+            groups = [head[i:i + 4] for i in range(0, len(head), 4)] + [a[-4:]]
+            shown = " ".join(bold(g) if i < 2 or i >= len(groups) - 2 else g for i, g in enumerate(groups)) if o["address"] else a
+            print(f"  To      {shown}: {bold(sats(o['value']))}{usd(o['value'])}")
+    print(f"  Fee     {sats(info['fee'])}{usd(info['fee'])} ({round(info['fee'] / info['vsize'], 1):g} sat/vB)")
+    print(f"  Total leaving the {name[info['from']]}: {bold(sats(info['amount'] + info['fee']))}{usd(info['amount'] + info['fee'])}")
+    if info["fee"] / info["vsize"] > 150:
+        print(orange("  This network fee is unusually high."))
+    print()
+
+
+def cmd_sign(ctx, a):
+    """Signs a payment file. Meant for the offline computer: it needs no network."""
+    eng = ctx.engine(sync=False)
+    p = _read_payment_file(a.file)
+    info = eng.inspect_psbt(p)
+    if info["signed"]:
+        raise Fail("This payment file is already signed. Send it from your online computer: fidelock broadcast <file>")
+    _print_payment(info)
+    ext = [o for o in info["outputs"] if not o["mine"] and o["address"]]
+    if ext:
+        print(orange("  Compare each address with the one you were given. A changed payment file would show a different address."))
+    if not ctx.args.yes and not confirm("Sign this payment?"):
+        print("Nothing was signed.")
+        return
+    if not ctx.args.yes and ext and info["amount"] >= 100_000:
+        typed = input("  Type the last 4 characters of the address you were given: ").strip()
+        if typed.lower() != ext[0]["address"][-4:].lower():
+            raise Fail("Those characters do not match the end of this address. If the address you were given is different, "
+                       "the payment file was changed. Nothing was signed.")
+    password, material = "", None
+    if info["from"] == "vault":
+        material = read_keyfile(a.keyfile)
+        password = getpass.getpass("Wallet password (or the separate vault password of a pre-1.0.3 wallet): ")
+    signed, txid = eng.sign_psbt(p, ctx.file, ctx.live, password, material)
+    src = os.path.expanduser(a.file)
+    out = os.path.expanduser(a.output) if a.output else (
+        src.replace("unsigned", "signed") if "unsigned" in os.path.basename(src) else os.path.splitext(src)[0] + "-signed.psbt")
+    if os.path.abspath(out) == os.path.abspath(src):
+        out = os.path.splitext(src)[0] + "-signed.psbt"
+    try:
+        with open(out, "wb") as fh:
+            fh.write(encode_psbt(signed))
+    except OSError as e:
+        raise Fail(f"Cannot write {out}: {e.strerror}")
+    print(green("Signed: ") + out)
+    print(dim(f"Transaction {txid}. Take the file to your online computer and run: fidelock broadcast {os.path.basename(out)}"))
+
+
+def cmd_broadcast(ctx, a):
+    """Checks a signed payment file and sends it."""
+    eng = ctx.engine(sync=False)
+    info = eng.check_signed_psbt(_read_payment_file(a.file))
+    price = fetch_usd_price() if ctx.prefs["settings"].get("showUsd", True) else None
+    _print_payment(info, (lambda n: f" (≈ {format_usd(n, price[0])})") if price else (lambda n: ""))
+    print(green("  ✓ Signatures checked") + f": signed by your {'cold vault' if info['from'] == 'vault' else 'live wallet'}.")
+    if not ctx.args.yes and not confirm("Send this transaction?"):
+        print("Nothing was sent.")
+        return
+    eng.broadcast({"hex": info["hex"], "txid": info["txid"]})
+    net = get_network(ctx.file["network"])
+    print(green("Sent. ") + f"Transaction {info['txid']}")
+    print(dim(f"{net['explorer']}/tx/{info['txid']}"))
 
 
 def cmd_move(ctx, a):
@@ -430,12 +532,14 @@ def build_parser():
     s.add_argument("--from", dest="source", default="live", choices=["live", "vault"])
     s.add_argument("--fee", help="fast (about 10 min), normal (about 30 min, default) or slow (about 1 hour), the same as mempool.space's high, medium and low priority; advanced: a fee rate in sat/vB such as 0.5")
     s.add_argument("--keyfile", help="vault key file (when sending from the vault)")
+    s.add_argument("--offline", metavar="FILE", help="from the vault: save an unsigned payment file to sign on an offline computer, instead of signing here")
     s.set_defaults(fn=cmd_send)
     s = sub.add_parser("move", help="move between the live wallet and the cold vault")
     s.add_argument("direction", choices=["to-vault", "to-live"])
     s.add_argument("amount", help="amount in BTC, for example 0.0005, or max")
     s.add_argument("--fee", help="fast (about 10 min), normal (about 30 min, default) or slow (about 1 hour), the same as mempool.space's high, medium and low priority; advanced: a fee rate in sat/vB such as 0.5")
     s.add_argument("--keyfile", help="vault key file (for to-live)")
+    s.add_argument("--offline", metavar="FILE", help="from the vault: save an unsigned payment file to sign on an offline computer, instead of signing here")
     s.set_defaults(fn=cmd_move)
     for name, fn, hlp, default in (("speedup", cmd_speedup, "pay a higher fee so a pending payment confirms sooner", "fast"),
                                    ("cancel", cmd_cancel, "cancel a pending payment and get the coins back", "normal")):
@@ -443,7 +547,16 @@ def build_parser():
         s.add_argument("txid", help="the payment's id from fidelock history (the first 8 or more characters are enough)")
         s.add_argument("--fee", help=f"new speed: fast, normal or slow, or a fee rate in sat/vB (default {default}); it always pays more than the old fee")
         s.add_argument("--keyfile", help="vault key file (for a payment from the vault)")
+        s.add_argument("--offline", metavar="FILE", help="for a vault payment: save an unsigned payment file to sign on an offline computer")
         s.set_defaults(fn=fn)
+    s = sub.add_parser("sign", help="sign a payment file (on your offline computer; needs no network)")
+    s.add_argument("file", help="the unsigned .psbt payment file")
+    s.add_argument("-o", "--output", help="where to save the signed file (default: next to it, named …signed…)")
+    s.add_argument("--keyfile", help="vault key file")
+    s.set_defaults(fn=cmd_sign)
+    s = sub.add_parser("broadcast", help="check a signed payment file and send it")
+    s.add_argument("file", help="the signed .psbt payment file")
+    s.set_defaults(fn=cmd_broadcast)
     s = sub.add_parser("history", help="recent activity")
     s.add_argument("-n", "--limit", type=int, default=25); s.set_defaults(fn=cmd_history)
     s = sub.add_parser("backup", help="copy the wallet file to one or more places and check each copy")

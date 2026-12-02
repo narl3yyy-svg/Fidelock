@@ -217,6 +217,16 @@ def _parse_der(d):
     return tuple(vals) if o == len(d) - 1 else None
 
 
+def verify_input_signature(tx, index):
+    """Checks the signature of a P2WPKH input whose witness is [signature, public key]."""
+    inp = tx["inputs"][index]
+    w = inp.get("witness")
+    if not w or len(w) != 2 or len(w[1]) != 33 or not isinstance(inp.get("value"), int):
+        return False
+    sig = _parse_der(w[0])
+    return sig is not None and ecdsa_verify(sig, sighash_segwit_v0(tx, index, p2wpkh_script_code(w[1]), inp["value"]), w[1])
+
+
 def sign_transaction(tx, get_private_key):
     for idx, inp in enumerate(tx["inputs"]):
         priv = get_private_key(inp)

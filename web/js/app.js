@@ -13,8 +13,9 @@ import {
 import { qrSvg } from './core/qr.js';
 import { estimateVsize } from './core/tx.js';
 import { fetchUsdPrice, formatUsd, saneUsd } from './core/price.js';
+import { decodePsbt, encodePsbt, psbtTxid } from './core/psbt.js';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -776,6 +777,8 @@ function reviewOnchain(sh, plan, back) {
     } catch (e) { done(); err.append(note('bad', e.message)); }
   } }, plan.from === 'vault' ? icon('shield') : icon(replacing ? 'zap' : 'send'),
   plan.cancel ? 'Cancel payment now' : replacing ? 'Speed up now' : plan.to === 'live' || plan.to === 'vault' ? 'Move now' : 'Send now');
+  const offlineBtn = plan.from === 'vault'
+    ? h('button', { class: 'btn secondary', onclick: () => exportForOffline(sh, plan) }, icon('file'), 'Sign on an offline computer instead') : null;
   if (replacing) {
     const orig = own(plan.original.to) || plan.original.to;
     sh.set(backBtn(back),
@@ -788,7 +791,7 @@ function reviewOnchain(sh, plan, back) {
         plan.cancel ? null : kv('Extra cost', withUsd(plan.fee - plan.oldFee))),
       plan.fee / plan.vsize > 150 ? note('warn', 'This network fee is unusually high right now. Go back and choose a slower speed unless you need it to confirm fast.') : null,
       plan.cancel ? note('warn', 'If the original payment confirms before the cancel does, the payment goes through and the cancel is dropped.') : null,
-      auth ? auth.el : null, err, send);
+      auth ? auth.el : null, err, send, offlineBtn);
     return;
   }
   sh.set(backBtn(back),
@@ -805,7 +808,7 @@ function reviewOnchain(sh, plan, back) {
     external ? note('warn', 'Compare the highlighted start and end with the address you were given. Some malware swaps copied addresses, and Bitcoin payments cannot be reversed.') : null,
     confirmIn ? h('label', { class: 'field' }, h('span', null, 'Type the last 4 characters of the address you were given'), confirmIn,
       h('p', { class: 'small muted', style: 'margin-top:6px' }, 'Asked for payments of 0.001 BTC or more. Read them from where you got the address, not from this screen.')) : null,
-    auth ? auth.el : null, err, send);
+    auth ? auth.el : null, err, send, offlineBtn);
 }
 const CONFIRM_ADDRESS_FROM = 100000; // sats (0.001 BTC)
 // An address in groups of 4, with the last 4 characters always a group of their own
@@ -934,6 +937,137 @@ async function scan() {
 }
 
 // ---------- settings ----------
+// ---------- offline signing ----------
+// A cold vault payment can be signed on a computer that is never online: this computer
+// saves an unsigned payment file (BIP174), the offline one checks and signs it, and this
+// one checks the signatures and sends it. The key file never touches this computer.
+const acctName = (a) => (a === 'vault' ? 'cold vault' : 'live wallet');
+
+function exportForOffline(sh, plan) {
+  const psbt = S.engine.exportPsbt(plan);
+  const name = `fidelock-unsigned-${psbtTxid(psbt).slice(0, 8)}.psbt`;
+  downloadFile(name, encodePsbt(psbt), 'application/octet-stream');
+  sh.set(
+    h('div', { class: 'stack center' },
+      h('div', { class: 'acct vault' }, h('div', { class: 'dot', style: 'margin:8px auto' }, icon('file'))),
+      h('h2', null, 'Payment file saved')),
+    note('', h('b', null, name), ' is not signed. On its own it cannot move any coins.'),
+    h('ol', { class: 'howto' },
+      h('li', null, 'Copy it to a USB stick.'),
+      h('li', null, 'On your offline computer, open Fidelock with a copy of this wallet file and choose Settings → Offline signing → ', h('b', null, 'Sign a payment file'), '. Check where the coins go, then sign with your password and key file.'),
+      h('li', null, 'Bring the signed file back and choose ', h('b', null, 'Send a signed payment file'), '.')),
+    h('button', { class: 'btn', onclick: () => openSendSigned(sh) }, icon('upload'), 'Send a signed payment file'),
+    h('button', { class: 'btn secondary', onclick: () => sh.close() }, 'Done for now'));
+}
+
+// What a payment file does, output by output, as checked against this wallet.
+function paymentCard(info) {
+  return h('div', { class: 'card' },
+    kv('From', info.from === 'vault' ? 'Cold vault' : 'Live wallet'),
+    info.outputs.map((o) => (o.mine
+      ? kv(o.mine === info.from ? `Back to your ${acctName(o.mine)} (change)` : `To your ${acctName(o.mine)}`, withUsd(o.value))
+      : h('div', { class: 'kv', style: 'display:block' }, h('span', { class: 'k' }, `To · ${withUsd(o.value)}`),
+        o.address ? addrGroups(o.address) : h('div', null, 'A non-standard output')))),
+    kv('Network fee', withUsd(info.fee) + ` (${Math.round((info.fee / info.vsize) * 10) / 10} sat/vB)`),
+    kv(`Total leaving the ${acctName(info.from)}`, withUsd(info.amount + info.fee)));
+}
+function feeWarnings(info) {
+  return [
+    info.fee / info.vsize > 150 ? note('warn', 'This network fee is unusually high.') : null,
+    info.amount && info.fee > info.amount * 0.1 ? note('warn', `The fee is ${Math.round((info.fee / info.amount) * 100)}% of the amount.`) : null,
+  ];
+}
+
+function openSignOffline(sh = sheet('Sign a payment file')) {
+  const err = h('div');
+  const body = h('div', { class: 'stack' });
+  const show = (p, info) => {
+    const auth = info.from === 'vault' ? vaultAuth('Enter your wallet password and choose your key file to sign this payment.') : null;
+    const ext = info.outputs.filter((o) => !o.mine && o.address);
+    const confirmIn = ext.length && info.amount >= CONFIRM_ADDRESS_FROM
+      ? h('input', { class: 'input mono', maxlength: 4, autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', placeholder: '····' }) : null;
+    const signErr = h('div');
+    const signBtn = h('button', { class: 'btn vault', onclick: async () => {
+      signErr.replaceChildren();
+      if (confirmIn && confirmIn.value.trim().toLowerCase() !== ext[0].address.slice(-4).toLowerCase()) {
+        signErr.append(note('bad', confirmIn.value.trim()
+          ? 'Those characters do not match the end of this address. If the address you were given is different, the payment file was changed. Do not sign it.'
+          : 'Type the last 4 characters of the address you were given.'));
+        return;
+      }
+      const done = busy(signBtn, 'Signing…');
+      try {
+        let password = '', keyfile = null;
+        if (auth) { ({ password, keyfile } = auth.get()); if (!keyfile) throw new Error('Choose your key file.'); }
+        const { psbt, txid } = await S.engine.signPsbt(p, S.file, S.live, password, keyfile);
+        if (auth) auth.clear();
+        const name = `fidelock-signed-${txid.slice(0, 8)}.psbt`;
+        const bytes = encodePsbt(psbt);
+        downloadFile(name, bytes, 'application/octet-stream');
+        body.replaceChildren(
+          note('good', h('b', null, name), ' is signed and saved. Copy it to your online computer and choose Settings → Offline signing → Send a signed payment file.'),
+          h('button', { class: 'btn secondary', onclick: () => downloadFile(name, bytes, 'application/octet-stream') }, icon('download'), 'Save it again'));
+      } catch (e) { done(); signErr.append(note('bad', e.message)); }
+    } }, icon('key'), 'Sign payment');
+    body.replaceChildren(...[paymentCard(info), ...feeWarnings(info),
+      ext.length ? note('warn', 'Compare each address with the one you were given. A changed payment file would show a different address here.') : null,
+      confirmIn ? h('label', { class: 'field' }, h('span', null, 'Type the last 4 characters of the address you were given'), confirmIn) : null,
+      auth ? auth.el : null, signErr, signBtn].filter(Boolean));
+  };
+  const fileIn = h('input', { type: 'file', accept: '.psbt', class: 'hidden', onchange: async () => {
+    const f = fileIn.files[0];
+    fileIn.value = '';
+    if (!f) return;
+    err.replaceChildren(); body.replaceChildren();
+    try {
+      const p = decodePsbt(await readFileBytes(f));
+      const info = S.engine.inspectPsbt(p);
+      if (info.signed) throw new Error('This payment file is already signed. Take it to your online computer and choose Send a signed payment file.');
+      show(p, info);
+    } catch (e) { err.append(note('bad', e.message)); }
+  } });
+  sh.set(
+    h('p', { class: 'muted' }, 'Use this on your offline computer. Choose the payment file made on your online computer: you check it here and sign it, so your key file never touches a computer that is online.'),
+    navigator.onLine ? note('warn', 'This computer seems to be connected to a network. For full protection, sign on a computer that is never connected.') : null,
+    h('button', { class: 'btn secondary', onclick: () => fileIn.click() }, icon('file'), 'Choose payment file'), fileIn, err, body);
+}
+
+function openSendSigned(sh = sheet('Send a signed payment file')) {
+  const net = getNetwork(S.file.network);
+  const err = h('div');
+  const body = h('div', { class: 'stack' });
+  const fileIn = h('input', { type: 'file', accept: '.psbt', class: 'hidden', onchange: async () => {
+    const f = fileIn.files[0];
+    fileIn.value = '';
+    if (!f) return;
+    err.replaceChildren(); body.replaceChildren();
+    try {
+      const info = S.engine.checkSignedPsbt(decodePsbt(await readFileBytes(f)));
+      const sendErr = h('div');
+      const send = h('button', { class: 'btn vault', onclick: async () => {
+        sendErr.replaceChildren();
+        const done = busy(send, 'Sending…');
+        try {
+          await S.engine.broadcast({ hex: info.hex, txid: info.txid });
+          sh.set(h('div', { class: 'stack center' },
+            h('div', { class: 'acct live' }, h('div', { class: 'dot', style: 'margin:8px auto' }, icon('check'))),
+            h('h2', null, 'Sent'),
+            h('p', { class: 'muted' }, `${fmtSats(info.amount)} is on its way. It confirms in the next blocks.`),
+            h('a', { class: 'btn secondary', href: `${net.explorer}/tx/${info.txid}`, target: '_blank', rel: 'noopener noreferrer' }, 'View on explorer'),
+            h('button', { class: 'btn', onclick: () => sh.close() }, 'Done')));
+          setTimeout(() => refresh(false), 2500);
+        } catch (e) { done(); sendErr.append(note('bad', e.message)); }
+      } }, icon('send'), 'Send now');
+      body.replaceChildren(...[paymentCard(info), ...feeWarnings(info),
+        note('good', `Signatures checked: this payment was signed by your ${acctName(info.from)}.`), sendErr, send].filter(Boolean));
+    } catch (e) { err.append(note('bad', e.message)); }
+  } });
+  sh.set(
+    h('p', { class: 'muted' }, 'Choose the signed payment file you brought back from your offline computer. Fidelock checks every signature before sending.'),
+    h('button', { class: 'btn secondary', onclick: () => fileIn.click() }, icon('file'), 'Choose signed file'), fileIn, err, body);
+  loadPrice();
+}
+
 // ---------- backup check ----------
 // There is no recovery phrase, so copies of the wallet file and the key file are the only
 // way back. A USB stick or disk can fail quietly; checking the copies now and then catches it.
@@ -1049,7 +1183,12 @@ function openSettings() {
     h('p', { class: 'muted small' }, 'Deletes the wallet from this device only. Do this only if you have working backup copies of the wallet file and key file.'),
     h('button', { class: 'btn danger', onclick: () => confirmRemove() }, 'Remove wallet…'));
 
-  sh.set(backup, display, security, server, about, remove);
+  const offline = h('div', { class: 'card stack' }, h('h2', null, 'Offline signing'),
+    h('p', { class: 'muted small' }, 'Keep your key file off the internet: prepare a cold vault payment here, sign it on a computer that is never online, then send it from here.'),
+    h('button', { class: 'btn secondary', onclick: () => openSignOffline() }, icon('key'), 'Sign a payment file'),
+    h('button', { class: 'btn secondary', onclick: () => openSendSigned() }, icon('upload'), 'Send a signed payment file'));
+
+  sh.set(backup, offline, display, security, server, about, remove);
 }
 
 function confirmRemove() {

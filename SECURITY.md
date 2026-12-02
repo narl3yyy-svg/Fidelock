@@ -12,7 +12,8 @@
 | Malicious software in the supply chain | There is none to compromise: zero third-party dependencies. |
 | Other websites (desktop app) | The local app listens on 127.0.0.1 only, needs a random 256-bit token, checks the Host header (DNS rebinding), and runs in its own browser profile without extensions. |
 | A copied address swapped by malware | The review screen shows the address in groups with its start and end highlighted, and for 0.001 BTC or more asks you to type its last 4 characters from where you got it. |
-| Malware on your computer | **Not fully protected.** The vault is not offline storage: its key is decrypted on this computer while you approve a vault payment, so malware present at that moment could misuse it. Keep the key file off the computer and move coins out of the vault rarely. |
+| Malware on your computer | **Not protected when you sign vault payments on that computer:** the vault key is decrypted there while you approve, so malware present at that moment could misuse it. **Protected with offline signing:** the key file never touches the online computer, and the offline computer shows where every coin goes (and checks that change comes back to your vault) before you sign, so a payment file changed by malware shows up. |
+| A changed payment file (offline signing) | Fidelock refuses coins that are not this wallet's and outputs that falsely claim to come back to it. Every signature commits to the amounts, and the online computer checks all signatures before sending. For 0.001 BTC or more, the offline computer asks for the address's last 4 characters. |
 | A changed copy of the hosted web app | A website can change the code it sends you at any visit. The desktop app only changes when you update it, so use it for savings. |
 | Other pages on the same website (web app) | Strict Content-Security-Policy, no inline scripts, no external code. Host on a dedicated subdomain (see docs/HOSTING.md). |
 
