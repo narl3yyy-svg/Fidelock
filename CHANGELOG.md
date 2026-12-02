@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.0
+
+* **Check your backup copies.** Settings → Backup → *Check your backup copies* checks a copy
+  of your wallet file and, with your password, a copy of your key file, and remembers when
+  you last did. If you have not checked for 6 months, the home screen reminds you. On the
+  command line, `fidelock verify` records the check too, and `fidelock balance` reminds you.
+* **Protection against swapped addresses.** Some malware replaces a copied Bitcoin address
+  with its own. The review screen now shows the address in groups with its start and end
+  highlighted, and for payments of 0.001 BTC or more asks you to type the address's last 4
+  characters from where you got it. A mismatch stops the payment. The command line asks
+  the same (skipped with `--yes`).
+* **Plain words about the cold vault.** The app, README and SECURITY.md now say clearly what
+  the vault protects against (a stolen wallet file, password or laptop) and what it does
+  not (malware on your computer while you move coins out): it is a locked vault on your
+  computer, not offline storage.
+
 ## 1.0.9
 
 * **Speed up or cancel a pending payment.** Tap a pending payment in Activity. **Speed up**

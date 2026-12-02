@@ -7,14 +7,14 @@ import { getNetwork, isValidAddress } from './core/networks.js';
 import { Esplora } from './core/esplora.js';
 import { Engine } from './core/engine.js';
 import {
-  createWallet, parseWalletFile, serializeWalletFile, unlockLive, makeKeyfile, keyfileMaterial, newKeyfileMaterial,
+  createWallet, parseWalletFile, serializeWalletFile, unlockLive, unlockVault, makeKeyfile, keyfileMaterial, newKeyfileMaterial,
   WrongSecretError, MIN_PASSWORD,
 } from './core/walletfile.js';
 import { qrSvg } from './core/qr.js';
 import { estimateVsize } from './core/tx.js';
 import { fetchUsdPrice, formatUsd, saneUsd } from './core/price.js';
 
-export const VERSION = '1.0.9';
+export const VERSION = '1.1.0';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -210,7 +210,7 @@ function renderWelcome() {
     h('div', { class: 'hero' }, logo(84), h('h1', null, 'Fidelock'), h('p', null, 'Your Bitcoin, in your hands. Spend easily, store safely.')),
     h('div', { class: 'features' },
       feature('wallet', 'Live wallet', 'Everyday bitcoin, ready to send or receive at any moment.'),
-      feature('shield', 'Cold vault', 'Long-term savings that only move with your vault password and your key file.'),
+      feature('shield', 'Cold vault', 'Long-term savings that only move with your password and a key file you keep elsewhere.'),
       feature('lock', 'Yours alone', 'No accounts, no cloud, no tracking. Your wallet file never leaves your devices.'),
     ),
     h('div', { class: 'stack' },
@@ -343,6 +343,7 @@ function stepVault(d) {
       kfStatus,
       h('p', { class: 'small muted' }, 'Your own file must be secret and must never change, such as an SSH private key (not a .pub file). If the file ever changes, the vault cannot be opened.'),
       note('info', 'Keep the key file off this computer, for example on two USB sticks. Then someone who learns your password still cannot touch your savings.'),
+      note('', h('b', null, 'What the vault is. '), 'A second, separately locked account in your wallet file, on this computer. It protects your savings if someone gets your wallet file or your password. It is not offline storage: if this computer is ever taken over by malware, the vault is at risk while you move coins out of it, so do that rarely.'),
       err, next));
 }
 
@@ -512,6 +513,9 @@ function renderHome() {
       h('div', { class: 'accounts' },
         acct('live', 'wallet', 'Live wallet', 'Ready to spend', e.live.total, e.live.pending, () => openReceive('live')),
         acct('vault', 'shield', 'Cold vault', 'Needs your password + key file', e.vault.total, e.vault.pending, () => openReceive('vault')))),
+    synced && backupCheckDue() ? note('', h('b', null, 'Check your backups. '),
+      checkedAt('wallet') ? 'It has been a while since you checked that your backup copies still open.' : 'Make sure your copies of the wallet file and key file open. It takes a minute.',
+      h('div', { style: 'margin-top:8px' }, h('button', { class: 'btn secondary small', onclick: () => openBackupCheck() }, icon('check'), 'Check now'))) : null,
     h('div', { class: 'section-title' }, 'Activity'),
     activity(),
     footer());
@@ -617,7 +621,7 @@ function openReceive(which = 'live') {
       h('div', { class: 'addr' }, addr),
       h('button', { class: 'btn secondary', onclick: () => copyText(addr) }, icon('copy'), 'Copy address'),
       w === 'vault'
-        ? note('', 'Anyone can send to your cold vault. Taking coins out needs your vault password and key file.')
+        ? note('', 'Anyone can send to your cold vault. Taking coins out needs your password and your key file.')
         : note('', 'A new address appears after each payment, for your privacy. Old addresses keep working.'));
   };
   sh.set(seg(opts, which, show), content);
@@ -707,7 +711,7 @@ function feePicker(onChange, initial = 'normal') {
   };
 }
 
-function vaultAuth() {
+function vaultAuth(text = 'Enter your wallet password and choose your key file to approve this. (Wallets made before version 1.0.3 may have a separate vault password: use that one.)') {
   const pw = plainPassword('Wallet password', 'off');
   let material = null;
   const name = h('span', { class: 'small muted' }, 'No key file chosen');
@@ -718,7 +722,7 @@ function vaultAuth() {
     fileIn.value = '';
   } });
   const el = h('div', { class: 'stack' },
-    note('', h('b', null, 'Cold vault. '), 'Enter your wallet password and choose your key file to approve this. (Wallets made before version 1.0.3 may have a separate vault password: use that one.)'),
+    note('', h('b', null, 'Cold vault. '), text),
     pw.el,
     h('div', { class: 'field' }, h('span', null, 'Key file'),
       h('div', { class: 'input-row' }, h('button', { type: 'button', class: 'btn secondary small', onclick: () => fileIn.click() }, icon('key'), 'Choose key file'), name), fileIn));
@@ -734,8 +738,20 @@ function reviewOnchain(sh, plan, back) {
   const own = (a) => (a === 'live' ? 'Your live wallet' : a === 'vault' ? 'Your cold vault' : null);
   const dest = own(plan.to) || plan.recipient.address;
   const replacing = !!plan.replaces;
+  // Some malware swaps a copied address for its own. The review shows the address in
+  // groups with the start and end highlighted, and for larger amounts asks you to type
+  // its last 4 characters, which a swapped address will not match.
+  const external = !replacing && !own(plan.to);
+  const confirmIn = external && plan.amount >= CONFIRM_ADDRESS_FROM
+    ? h('input', { class: 'input mono', maxlength: 4, autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', placeholder: '····' }) : null;
   const send = h('button', { class: 'btn ' + (plan.from === 'vault' ? 'vault' : 'live'), onclick: async () => {
     err.replaceChildren();
+    if (confirmIn && confirmIn.value.trim().toLowerCase() !== plan.recipient.address.slice(-4).toLowerCase()) {
+      err.append(note('bad', confirmIn.value.trim()
+        ? 'Those characters do not match the end of this address. Compare it with the address you were given: if they differ, your copied address may have been swapped. Do not send.'
+        : 'Type the last 4 characters of the address you were given.'));
+      return;
+    }
     const done = busy(send, plan.from === 'vault' ? 'Opening vault and signing…' : 'Signing…');
     try {
       let signed;
@@ -777,15 +793,29 @@ function reviewOnchain(sh, plan, back) {
   }
   sh.set(backBtn(back),
     h('div', { class: 'card' },
-      kv('To', dest, plan.to !== 'live' && plan.to !== 'vault'),
+      external
+        ? h('div', { class: 'kv', style: 'display:block' }, h('span', { class: 'k' }, 'To'), addrGroups(plan.recipient.address))
+        : kv('To', dest),
       kv('From', plan.from === 'vault' ? 'Cold vault' : 'Live wallet'),
       kv('Amount', fmtSats(plan.amount) + (fmtUsd(plan.amount) ? ` · ≈ ${fmtUsd(plan.amount)}` : '')),
       kv('Network fee', fmtSats(plan.fee) + (fmtUsd(plan.fee) ? ` · ≈ ${fmtUsd(plan.fee)}` : '')),
       kv('Total', fmtSats(plan.amount + plan.fee) + (fmtUsd(plan.amount + plan.fee) ? ` · ≈ ${fmtUsd(plan.amount + plan.fee)}` : ''))),
     pct > 0.1 ? note('warn', `The fee is ${Math.round(pct * 100)}% of the amount. Consider sending a larger amount or a slower fee.`) : null,
     plan.fee / plan.vsize > 150 ? note('warn', 'This network fee is unusually high right now. Go back and choose Normal or Slow unless you need it to confirm fast.') : null,
-    plan.to !== 'live' && plan.to !== 'vault' ? note('warn', 'Check the address carefully. Bitcoin payments cannot be reversed.') : null,
+    external ? note('warn', 'Compare the highlighted start and end with the address you were given. Some malware swaps copied addresses, and Bitcoin payments cannot be reversed.') : null,
+    confirmIn ? h('label', { class: 'field' }, h('span', null, 'Type the last 4 characters of the address you were given'), confirmIn,
+      h('p', { class: 'small muted', style: 'margin-top:6px' }, 'Asked for payments of 0.001 BTC or more. Read them from where you got the address, not from this screen.')) : null,
     auth ? auth.el : null, err, send);
+}
+const CONFIRM_ADDRESS_FROM = 100000; // sats (0.001 BTC)
+// An address in groups of 4, with the last 4 characters always a group of their own
+// (they are what you are asked to type), and the first two and last two groups highlighted.
+function groupAddress(addr) {
+  return [...(addr.slice(0, -4).match(/.{1,4}/g) || []), addr.slice(-4)];
+}
+function addrGroups(addr) {
+  const g = groupAddress(addr);
+  return h('div', { class: 'addr-groups' }, g.map((x, i) => h('span', null, i < 2 || i >= g.length - 2 ? h('b', null, x) : x)));
 }
 function kv(k, v, mono = false) { return h('div', { class: 'kv' }, h('span', { class: 'k' }, k), h('span', { class: 'v' + (mono ? ' mono' : '') }, v)); }
 
@@ -862,7 +892,8 @@ function openMove() {
   const err = h('div');
   const explain = h('div');
   const upd = () => explain.replaceChildren(dir === 'to-vault'
-    ? note('', `Move savings into the cold vault. Available in live: ${fmtSats(S.engine.live.total)}.`)
+    ? note('', `Move savings into the cold vault. Available in live: ${fmtSats(S.engine.live.total)}. `,
+      h('span', { class: 'small muted' }, 'The vault stays locked in your wallet file on this computer: it guards against a stolen file or password, not against malware on this computer.'))
     : note('warn', `Taking coins out of the vault needs your wallet password and key file. In the vault: ${fmtSats(S.engine.vault.total)}.`));
   const next = h('button', { class: 'btn', onclick: async () => {
     err.replaceChildren();
@@ -903,27 +934,81 @@ async function scan() {
 }
 
 // ---------- settings ----------
+// ---------- backup check ----------
+// There is no recovery phrase, so copies of the wallet file and the key file are the only
+// way back. A USB stick or disk can fail quietly; checking the copies now and then catches it.
+const DAY = 86400000;
+const BACKUP_CHECK_DAYS = 180;
+function checkedAt(what) { return (S.prefs && S.prefs.checks && S.prefs.checks[what]) || 0; }
+function checkedText(what) { const t = checkedAt(what); return t ? 'last checked ' + new Date(t).toLocaleDateString() : 'not checked yet'; }
+function backupCheckDue() { return Date.now() - checkedAt('wallet') > BACKUP_CHECK_DAYS * DAY; }
+async function markChecked(what) { S.prefs.checks = { ...(S.prefs.checks || {}), [what]: Date.now() }; await savePrefs(); }
+
+function openBackupCheck() {
+  const sh = sheet('Check your backups');
+  const walletOut = h('div');
+  const keyOut = h('div');
+  const cap = (t) => t[0].toUpperCase() + t.slice(1) + '.';
+  const walletWhen = h('p', { class: 'small muted' });
+  const keyWhen = h('p', { class: 'small muted' });
+  const showWhen = () => {
+    walletWhen.textContent = 'Choose a copy, for example from a USB stick. ' + cap(checkedText('wallet'));
+    keyWhen.textContent = cap(checkedText('keyfile'));
+  };
+  showWhen();
+  const walletIn = h('input', { type: 'file', accept: '.fidelock', class: 'hidden', onchange: async () => {
+    const f = walletIn.files[0];
+    walletIn.value = '';
+    if (!f) return;
+    try {
+      const other = parseWalletFile(new TextDecoder().decode(await readFileBytes(f)));
+      if (JSON.stringify(other) === JSON.stringify(S.file)) {
+        await markChecked('wallet');
+        showWhen();
+        walletOut.replaceChildren(note('good', h('b', null, f.name), ' is a good copy of this wallet. It opens with your password.'));
+      } else if (other.id === S.file.id) {
+        walletOut.replaceChildren(note('bad', h('b', null, f.name), ' belongs to this wallet but has been changed or damaged. Replace it with a fresh copy (Download wallet file).'));
+      } else walletOut.replaceChildren(note('bad', h('b', null, f.name), ' is a different wallet, not a copy of this one.'));
+    } catch (e) { walletOut.replaceChildren(note('bad', h('b', null, f.name), ': ', e.message, ' Replace this copy.')); }
+    renderHome();
+  } });
+  const auth = vaultAuth('Enter your wallet password and choose a copy of your key file. Fidelock checks that together they open the cold vault. Nothing is moved.');
+  const checkKey = h('button', { class: 'btn secondary', onclick: async () => {
+    keyOut.replaceChildren();
+    const done = busy(checkKey, 'Checking…');
+    try {
+      const { password, keyfile } = auth.get();
+      if (!keyfile) throw new Error('Choose a copy of your key file.');
+      const seed = await unlockVault(S.file, S.live, password, keyfile);
+      wipe(seed);
+      auth.clear();
+      await markChecked('keyfile');
+      showWhen();
+      keyOut.replaceChildren(note('good', 'This key file opens your cold vault.'));
+    } catch (e) { keyOut.replaceChildren(note('bad', e.message)); }
+    done();
+  } }, icon('key'), 'Check this key file');
+  sh.set(
+    h('p', { class: 'muted' }, 'Your wallet file and, for the cold vault, your key file are the only way back to your coins. Check each copy every few months: USB sticks and disks can fail without warning.'),
+    h('div', { class: 'card stack' }, h('h3', null, 'Wallet file copies'),
+      walletWhen,
+      h('button', { class: 'btn secondary', onclick: () => walletIn.click() }, icon('file'), 'Check a wallet file copy'), walletIn, walletOut),
+    h('div', { class: 'card stack' }, h('h3', null, 'Key file copies'),
+      keyWhen,
+      auth.el, checkKey, keyOut));
+}
+
 function openSettings() {
   const sh = sheet('Settings');
   const st = settings();
   const net = getNetwork(S.file.network);
 
   // Backup
-  const verifyIn = h('input', { type: 'file', accept: '.fidelock', class: 'hidden', onchange: async () => {
-    const f = verifyIn.files[0];
-    verifyIn.value = '';
-    if (!f) return;
-    try {
-      const other = parseWalletFile(new TextDecoder().decode(await readFileBytes(f)));
-      if (JSON.stringify(other) === JSON.stringify(S.file)) toast(`${f.name} is a good copy of this wallet`);
-      else if (other.id === S.file.id) toast(`${f.name} belongs to this wallet but differs. Replace it with a fresh copy.`, true);
-      else toast(`${f.name} is a different wallet.`, true);
-    } catch (e) { toast(`${f.name}: ${e.message}`, true); }
-  } });
   const backup = h('div', { class: 'card stack' }, h('h2', null, 'Backup'),
     h('p', { class: 'muted small' }, 'Keep copies of the wallet file and the key file in at least two places each. The wallet file never changes, so old copies stay valid.'),
+    h('p', { class: 'small' }, `Wallet file copies: ${checkedText('wallet')}`, h('br'), `Key file copies: ${checkedText('keyfile')}`),
     h('button', { class: 'btn secondary', onclick: () => { downloadFile(walletFileName(), serializeWalletFile(S.file), 'application/json'); toast('Wallet file saved'); } }, icon('download'), 'Download wallet file'),
-    h('button', { class: 'btn secondary', onclick: () => verifyIn.click() }, icon('check'), 'Check a backup copy'), verifyIn);
+    h('button', { class: 'btn secondary', onclick: () => openBackupCheck() }, icon('check'), 'Check your backup copies'));
 
   // Display
   const display = h('div', { class: 'card stack' }, h('h2', null, 'Display'),

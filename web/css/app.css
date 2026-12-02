@@ -163,6 +163,11 @@ textarea.input { resize: vertical; min-height: 84px; font-family: var(--mono); f
 .note.warn .i { color: var(--warn); }
 .note.bad { background: var(--bad-soft); }
 .note.bad .i { color: var(--bad); }
+.note.good { background: color-mix(in srgb, var(--good) 12%, transparent); }
+.note.good .i { color: var(--good); }
+.addr-groups { font-family: var(--mono, ui-monospace, monospace); font-size: 15px; line-height: 1.7; word-break: break-all; }
+.addr-groups span { margin-right: 6px; white-space: nowrap; display: inline-block; }
+.addr-groups b { color: var(--text); background: var(--warn-soft); border-radius: 4px; padding: 0 2px; }
 
 .meter { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; margin-top: 8px; }
 .meter > div { height: 100%; width: 0; transition: width 0.2s, background 0.2s; }

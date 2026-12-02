@@ -71,7 +71,7 @@ export function toast(msg, bad = false) {
 }
 
 export function note(kind, ...content) {
-  return h('div', { class: 'note ' + (kind || '') }, icon(kind === 'warn' ? 'alert' : kind === 'bad' ? 'alert' : 'info'), h('div', null, ...content));
+  return h('div', { class: 'note ' + (kind || '') }, icon(kind === 'warn' ? 'alert' : kind === 'bad' ? 'alert' : kind === 'good' ? 'check' : 'info'), h('div', null, ...content));
 }
 
 let openSheetEl = null;

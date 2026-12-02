@@ -32,7 +32,7 @@ for as long as browsers and Python do.
 | | |
 |---|---|
 | 🟠 **Live wallet** | Native SegWit (`bc1q…`) addresses, a fresh address for every payment, fee presets with a custom option, send-max, and **Speed up** or **Cancel** for a payment that is taking too long. |
-| 🔵 **Cold vault** | A separate key that is double-locked: your password **and** a key file (a Fidelock key file, or a secret file that never changes such as an SSH *private* key; public keys are refused). Anyone can deposit; nothing leaves without both. |
+| 🔵 **Cold vault** | A separate key that is double-locked: your password **and** a key file (a Fidelock key file, or a secret file that never changes such as an SSH *private* key; public keys are refused). Anyone can deposit; nothing leaves without both. It lives in the same wallet file on your computer, so it is a locked vault, not offline storage ([what that means](#what-the-vault-protects-against)). |
 | 🗂 **One file, forever** | The wallet file never changes after it is created, so a copy you make today still works in ten years. |
 | 🖥 **Everywhere** | A native desktop app and command line for Linux, a Mac app, and the same app in any modern browser for Windows and Android (installable to the home screen and works offline). |
 | 🪶 **Lightweight** | About 170 KB for the whole app. No background service, no blockchain download. It starts in a second. |
@@ -134,6 +134,21 @@ Save your wallet file and key file to other places as soon as you create the wal
 * Keep the key file on a USB stick in a drawer. Then a thief who gets your laptop **and**
   your password still cannot touch your savings.
 
+### What the vault protects against
+
+The vault is **not** offline ("air-gapped") storage. Its encrypted key lives in your wallet
+file, and when you move coins out, it is decrypted on the computer you are using.
+
+| | Vault keeps your savings safe? |
+|---|---|
+| Someone copies your wallet file | ✅ Yes: it needs your password **and** the key file |
+| Someone learns your password | ✅ Yes: it still needs the key file |
+| Your laptop is stolen, key file is elsewhere | ✅ Yes |
+| Malware controls your computer while you move coins out of the vault | ❌ No |
+
+So keep the key file off the computer, and move coins out of the vault rarely. For savings
+you could not afford to lose, a dedicated offline signing device is stronger.
+
 ## Backups
 
 There is **no recovery phrase**. Your files and your password are the only way back in.
@@ -149,7 +164,9 @@ That makes backups the most important thing you do:
 The wallet file never changes, so your copies never go out of date. To check that a copy
 still works:
 
-* **App:** Settings → *Check a backup copy*
+* **App:** Settings → Backup → *Check your backup copies*. It checks copies of the wallet
+  file and, with your password, copies of the key file. If you have not checked for 6
+  months, the home screen reminds you.
 * **Command line:** `fidelock verify /media/usb/fidelock-wallet.fidelock --keyfile /media/usb2/fidelock-vault.fidekey`
 
 The command line can also make the copies for you and check each one byte for byte:

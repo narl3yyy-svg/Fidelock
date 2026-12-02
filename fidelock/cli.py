@@ -227,6 +227,8 @@ def cmd_balance(ctx, a):
     print(bold(f"{'Total'.ljust(12)} {sats(total):>22}") + usd(total))
     if price:
         print(dim(f"1 BTC ≈ {format_usd(100_000_000, price[0])} ({price[1]})"))
+    if time.time() * 1000 - ctx.prefs.get("checks", {}).get("wallet", 0) > 180 * 86400 * 1000:
+        print(dim("Check that your backup copies still open: fidelock verify <copy> --keyfile <key file copy>"))
 
 
 def cmd_receive(ctx, a):
@@ -259,7 +261,12 @@ def _review_and_send(ctx, eng, plan, keyfile_path=None):
             print(orange("  If the original payment confirms before the cancel does, the payment goes through."))
     else:
         print(f"  From    {'Cold vault' if plan['from'] == 'vault' else 'Live wallet'}")
-        print(f"  To      {to}")
+        if plan["to"] in ("live", "vault"):
+            print(f"  To      {to}")
+        else:
+            head = to[:-4]
+            groups = [head[i:i + 4] for i in range(0, len(head), 4)] + [to[-4:]]  # the last 4 characters are their own group
+            print("  To      " + " ".join(bold(g) if i < 2 or i >= len(groups) - 2 else g for i, g in enumerate(groups)))
         print(f"  Amount  {sats(plan['amount'])}{usd(plan['amount'])}")
         print(f"  Fee     {sats(plan['fee'])}{usd(plan['fee'])}")
         print(f"  Total   {bold(sats(plan['amount'] + plan['fee']))}{usd(plan['amount'] + plan['fee'])}")
@@ -272,6 +279,12 @@ def _review_and_send(ctx, eng, plan, keyfile_path=None):
     if not ctx.args.yes and not confirm(question):
         print("Cancelled. Nothing was sent.")
         return
+    # Malware can swap a copied address: for larger payments, ask for its last 4 characters.
+    if not ctx.args.yes and not plan.get("replaces") and plan["to"] not in ("live", "vault") and plan["amount"] >= 100_000:
+        typed = input("  Type the last 4 characters of the address you were given (read them from where you got it): ").strip()
+        if typed.lower() != plan["recipient"]["address"][-4:].lower():
+            raise Fail("Those characters do not match the end of this address. If the address you were given is different, "
+                       "your copied address may have been swapped. Nothing was sent.")
     if plan["from"] == "vault":
         material = read_keyfile(keyfile_path)
         signed = eng.sign_vault(plan, ctx.file, ctx.live, getpass.getpass("Wallet password (or the separate vault password of a pre-1.0.3 wallet): "), material)
@@ -349,12 +362,21 @@ def cmd_verify(ctx, a):
     print(f"Wallet file OK: id {f['id']}, {get_network(f['network'])['label']}")
     live = unlock_live(f, getpass.getpass("Wallet password (to check it opens): "))
     print(green("✓ Wallet password opens the live wallet"))
+    in_use = read_text(ctx.path) if os.path.exists(ctx.path) else None
+    same = in_use is not None and parse_wallet_file(in_use) == f
+    checks = ctx.prefs.setdefault("checks", {})
     if a.keyfile:
         from .walletfile import unlock_vault
         unlock_vault(f, live, getpass.getpass("Password for the vault (your wallet password, or a pre-1.0.3 vault password): "), read_keyfile(a.keyfile))
         print(green("✓ Password and key file open the cold vault"))
-    if os.path.exists(ctx.path) and read_text(ctx.path) == text:
+        if same:
+            checks["keyfile"] = int(time.time() * 1000)
+    if same:
         print(green("✓ Identical to the wallet in use"))
+        checks["wallet"] = int(time.time() * 1000)
+        save_prefs(ctx.prefs)
+    elif in_use is not None:
+        print(orange("This copy is not identical to the wallet in use: it is another wallet, or it has been changed."))
 
 
 def cmd_keyfile(ctx, a):
