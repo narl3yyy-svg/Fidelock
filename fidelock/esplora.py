@@ -90,6 +90,10 @@ class Esplora:
     def utxos(self, a):
         return self.get_json(f"/address/{a}/utxo")
 
+    def txs_chain(self, a, last_txid):
+        """The next 25 confirmed transactions, older than last_txid."""
+        return self.get_json(f"/address/{a}/txs/chain/{last_txid}")
+
     def txs(self, a):
         return self.get_json(f"/address/{a}/txs")
 

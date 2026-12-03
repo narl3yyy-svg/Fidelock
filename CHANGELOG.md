@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0
+
+* **Private payment notes.** Add a note when you send ("rent", "bought from Sam"), or later:
+  tap any payment in Activity, type a note and save. Notes show in Activity, follow a
+  payment when you speed it up or cancel it, and are kept when you sign offline. They are
+  encrypted with your wallet's key, stored only on this device, and never sent anywhere.
+* **Payment details for every payment.** Tapping a confirmed payment now opens its details
+  (amount, fee, date, transaction ID, note) instead of going straight to the explorer.
+* **Export your history (CSV).** Settings → History → *Export history (CSV)*: date, type,
+  account, amount, fee, change in the wallet, transaction ID and note, for taxes or a
+  spreadsheet. Notes that look like spreadsheet formulas are exported as plain text.
+* **Complete history.** Servers send each address's newest 25 transactions; Fidelock now
+  fetches older ones too (up to 1,000 per address), so history and export are complete.
+* **Command line:** `fidelock note <id> <text>`, `fidelock history --csv FILE`, and notes in
+  `fidelock history`. The app and the command line share the same notes and write
+  identical CSV files.
+
 ## 1.2.1
 
 Speed, memory and stability. No change to wallet files or payments.

@@ -9,6 +9,7 @@ from .psbt import is_signed, extract_transaction, psbt_txid
 from .walletfile import account_path, unlock_vault
 
 GAP = {0: 20, 1: 10}
+MAX_TX_PAGES = 40  # 25 transactions each
 
 
 def _slim_tx(t):
@@ -91,18 +92,18 @@ class Engine:
                     gap = 0
                     sig = (cs["tx_count"], cs["funded_txo_sum"], cs["spent_txo_sum"], ms["tx_count"], ms["funded_txo_sum"], ms["spent_txo_sum"])
                     bal = cs["funded_txo_sum"] - cs["spent_txo_sum"] + ms["funded_txo_sum"] - ms["spent_txo_sum"]
-                    found.append((k, sig, bal))
+                    found.append((k, sig, bal, cs["tx_count"] + ms["tx_count"]))
                 else:
                     gap += 1
             index += len(batch)
 
         def load(item):
-            k, sig, bal = item
+            k, sig, bal, total = item
             entry = self.addr_cache.get(k["address"])
             # Pending payments are always downloaded again: a payment replaced by a speed-up
             # or cancel leaves the address totals unchanged, so its signature alone cannot tell.
             if entry is None or entry["sig"] != sig or entry["pending"]:
-                txs = [_slim_tx(t) for t in self.esplora.txs(k["address"])]
+                txs = [_slim_tx(t) for t in self._all_txs(k["address"], self.esplora.txs(k["address"]), total)]
                 entry = {"sig": sig, "utxos": self.esplora.utxos(k["address"]) if bal > 0 else [], "txs": txs,
                          "pending": any(not (t.get("status") or {}).get("confirmed") for t in txs)}
                 self.addr_cache[k["address"]] = entry
@@ -113,6 +114,24 @@ class Engine:
                                    "pubkey": k["pubkey"], "path": (chain, k["index"]), "address": k["address"]})
             for t in entry["txs"]:
                 seen[t["txid"]] = t
+
+    def _all_txs(self, address, txs, total):
+        """Servers send an address's newest 25 confirmed transactions; older ones come in
+        pages. Fetches them all (up to MAX_TX_PAGES pages) so the history is complete."""
+        txs = list(txs)
+        have = {t["txid"] for t in txs}
+        for _ in range(MAX_TX_PAGES):
+            if len(txs) >= total or not hasattr(self.esplora, "txs_chain"):
+                break
+            last = next((t for t in reversed(txs) if (t.get("status") or {}).get("confirmed")), None)
+            if last is None:
+                break
+            fresh = [t for t in self.esplora.txs_chain(address, last["txid"]) if t["txid"] not in have]
+            if not fresh:
+                break
+            have.update(t["txid"] for t in fresh)
+            txs += fresh
+        return txs
 
     def sync(self, full=True):
         seen = {}

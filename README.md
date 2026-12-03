@@ -36,6 +36,7 @@ for as long as browsers and Python do.
 | 🗂 **One file, forever** | The wallet file never changes after it is created, so a copy you make today still works in ten years. |
 | 🖥 **Everywhere** | A native desktop app and command line for Linux, a Mac app, and the same app in any modern browser for Windows and Android (installable to the home screen and works offline). |
 | 🪶 **Lightweight** | About 170 KB for the whole app. No background service, no blockchain download. It starts in a second. |
+| 📝 **Notes and export** | Add a private note to any payment ("rent", "bought from Sam"). Notes are encrypted on your device and never sent anywhere. Export your whole history as a spreadsheet file (CSV) for taxes. |
 | ₿ **BTC everywhere** | Every amount is shown and entered in BTC, to 8 decimal places. |
 | 🔒 **Private by design** | Nothing is sent anywhere except blockchain lookups (and the BTC price, for dollar values) to the server you choose (you can run your own). |
 
@@ -209,6 +210,8 @@ fidelock send bc1q… max --fee fast     # speed: fast, normal (default) or slow
 fidelock move to-vault 0.01            # live → vault
 fidelock move to-live 0.002 --keyfile /media/usb/fidelock-vault.fidekey
 fidelock history
+fidelock history --csv history.csv     # every payment, for a spreadsheet
+fidelock note 6bc46285 rent for December   # private note (encrypted, only on this computer)
 fidelock speedup 6bc46285              # pay a higher fee on a pending payment (id from history)
 fidelock cancel 6bc46285               # cancel a pending payment and get the coins back
 fidelock move to-live 0.01 --offline /media/usb/unsigned.psbt   # sign on an offline computer…

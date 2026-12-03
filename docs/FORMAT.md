@@ -147,6 +147,20 @@ fingerprint. The offline signer derives both account keys, matches the fingerpri
 that every input's key and script and every claimed change output really belong to the
 wallet, and refuses the file otherwise. Unknown fields are kept unchanged.
 
+## Payment notes
+
+Notes live with the app's settings (`prefs.json`, or the browser's storage), never in
+the wallet file, which does not change. They are a JSON object `{txid: note}`, sealed
+per wallet:
+
+```
+key   = HMAC-SHA256(key = live seed, "fidelock-notes-v1")
+box   = XChaCha20-Poly1305(key, 24-byte random nonce, JSON, AAD "fidelock:notes:1:" + wallet id)
+prefs.notes[wallet id] = { "v": 1, "nonce": base64, "data": base64 }
+```
+
+Notes are one line of at most 200 characters.
+
 ## Recovering without Fidelock
 
 With the wallet file, the passwords and the key file, anyone can follow this document with

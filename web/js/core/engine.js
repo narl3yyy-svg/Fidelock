@@ -26,7 +26,8 @@ function slimTx(t) {
 const slimUtxo = (u) => ({ txid: u.txid, vout: u.vout, value: u.value, status: { confirmed: !!(u.status && u.status.confirmed) } });
 
 const GAP = { 0: 20, 1: 10 };
-const INFO_TTL_MS = 10000;  // receive chain, change chain (full scan)
+const INFO_TTL_MS = 10000;
+const MAX_TX_PAGES = 40; // 25 transactions each  // receive chain, change chain (full scan)
 const QUICK = { 0: 3, 1: 2 };  // quick refresh look-ahead
 
 class Account {
@@ -113,17 +114,18 @@ export class Engine {
           acct.used[chain] = k.index;
           gap = 0;
           const sig = [cs.tx_count, cs.funded_txo_sum, cs.spent_txo_sum, ms.tx_count, ms.funded_txo_sum, ms.spent_txo_sum].join(':');
-          found.push({ k, sig, balance: cs.funded_txo_sum - cs.spent_txo_sum + ms.funded_txo_sum - ms.spent_txo_sum });
+          found.push({ k, sig, total: cs.tx_count + ms.tx_count, balance: cs.funded_txo_sum - cs.spent_txo_sum + ms.funded_txo_sum - ms.spent_txo_sum });
         } else gap++;
       }
       index += batch.length;
     }
-    await Promise.all(found.map(async ({ k, sig, balance }) => {
+    await Promise.all(found.map(async ({ k, sig, total, balance }) => {
       let entry = this.addrCache.get(k.address);
       // Pending payments are always downloaded again: a payment replaced by a speed-up
       // or cancel leaves the address totals unchanged, so its signature alone cannot tell.
       if (!entry || entry.sig !== sig || entry.pending) {
-        const [utxos, txs] = await Promise.all([balance > 0 ? this.esplora.utxos(k.address) : [], this.esplora.txs(k.address)]);
+        const [utxos, first] = await Promise.all([balance > 0 ? this.esplora.utxos(k.address) : [], this.esplora.txs(k.address)]);
+        const txs = await this._allTxs(k.address, first, total);
         entry = { sig, utxos: utxos.map(slimUtxo), txs: txs.map(slimTx), pending: txs.some((t) => !t.status || !t.status.confirmed) };
         this.addrCache.set(k.address, entry);
       }
@@ -132,6 +134,22 @@ export class Engine {
       }
       for (const t of entry.txs) seen.set(t.txid, t);
     }));
+  }
+
+  // Servers send an address's newest 25 confirmed transactions; older ones come in pages.
+  // Fetches them all (up to MAX_TX_PAGES pages) so the history and its export are complete.
+  async _allTxs(address, txs, total) {
+    const all = txs.slice();
+    const have = new Set(all.map((t) => t.txid));
+    for (let page = 0; all.length < total && page < MAX_TX_PAGES; page++) {
+      let last = null;
+      for (let i = all.length - 1; i >= 0 && !last; i--) if (all[i].status && all[i].status.confirmed) last = all[i];
+      if (!last || !this.esplora.txsChain) break;
+      const fresh = (await this.esplora.txsChain(address, last.txid)).filter((t) => !have.has(t.txid));
+      if (!fresh.length) break;
+      for (const t of fresh) { have.add(t.txid); all.push(t); }
+    }
+    return all;
   }
 
   // Address totals. Only the full scan that directly follows the quick first scan reuses

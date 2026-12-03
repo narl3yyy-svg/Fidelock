@@ -25,6 +25,7 @@ from fidelock import tx as T  # noqa: E402
 from fidelock import walletfile as W  # noqa: E402
 from fidelock import engine as G  # noqa: E402
 from fidelock import psbt as PS  # noqa: E402
+from fidelock import notes as NT  # noqa: E402
 
 V = json.load(open(os.path.join(HERE, "vectors.json"), encoding="utf-8"))
 bx = bytes.fromhex
@@ -458,6 +459,39 @@ def quick_refresh_keeps_coins_after_a_gap():
     eng.sync(full=False)
     eq(eng.live.confirmed, 13000, "quick refresh")
 
+@test
+def notes_and_csv_basics():
+    seed = os.urandom(32)
+    t = "a1" * 32
+    box = NT.seal_notes({t: "rent"}, seed, "w")
+    assert "rent" not in json.dumps(box)
+    eq(NT.open_notes(box, seed, "w"), {t: "rent"}); eq(NT.open_notes(box, seed, "x"), {}); eq(NT.open_notes(None, seed, "w"), {})
+    eq(NT.clean_note("  a\nb\t c "), "a b c"); eq(len(NT.clean_note("x" * 500)), NT.MAX_NOTE)
+    eq(NT.btc_text(-50141), "-0.00050141"); eq(NT.btc_text(0), "0.00000000")
+
+
+@test
+def long_history_is_paged():
+    live = WALLET["live"]
+    chain = FakeChain()
+    eng = G.Engine(live.net, live.live_seed, live.vault_pub, chain)
+    a = eng.live.key(0, 0)["address"]
+    for i in range(60):
+        chain.fund(a, 1000 + i)
+
+    def all_txs():
+        return [chain.txmap[t] for t in reversed(chain.addrs[a]["txids"])]
+
+    def page(addr, last):
+        lst = all_txs()
+        i = next(n for n, t in enumerate(lst) if t["txid"] == last)
+        return lst[i + 1:i + 26]
+    chain.txs = lambda addr: all_txs()[:25] if addr == a else []
+    chain.txs_chain = page
+    eng.sync()
+    eq(len(eng.history), 60)
+
+
 def cross(d):
     @test
     def opens_wallet_made_by_web_app():
@@ -484,6 +518,15 @@ def cross(d):
         open(os.path.join(d, "py-signed.psbt"), "wb").write(PS.encode_psbt(signed))
 
     @test
+    def notes_and_csv_match_web_app():
+        f = W.parse_wallet_file(open(os.path.join(d, "js-wallet.fidelock")).read())
+        live = W.unlock_live(f, "live password 1")
+        n = json.load(open(os.path.join(d, "js-notes.json")))
+        eq(NT.open_notes(n["box"], live.live_seed, n["id"]), {"a1" * 32: "from the web app"})
+        h = json.load(open(os.path.join(d, "js-history.json")))
+        eq(NT.history_csv(h["history"], h["notes"]), open(os.path.join(d, "js-history.csv"), newline="").read(), "same CSV")
+
+    @test
     def writes_wallet_for_web_app():
         text, mat = W.make_keyfile()
         f = W.create_wallet("testnet", "python password", "python vault pw", mat, iterations=100000)
@@ -497,6 +540,7 @@ def cross(d):
         plan = eng.plan("vault", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx", 330000, 3)
         open(os.path.join(d, "py-unsigned.psbt"), "wb").write(PS.encode_psbt(eng.export_psbt(plan)))
         direct = eng.sign_vault(plan, f, live, "python vault pw", mat)
+        json.dump(NT.seal_notes({"b2" * 32: "from the command line"}, live.live_seed, f["id"]), open(os.path.join(d, "py-notes.json"), "w"))
         json.dump({"live0": eng.live.key(0, 0)["address"], "vault0": eng.vault.key(0, 0)["address"], "signed_hex": direct["hex"]},
                   open(os.path.join(d, "py-expected.json"), "w"))
 

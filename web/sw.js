@@ -1,12 +1,12 @@
 // Offline support: keeps a copy of the app so it opens without a connection and
 // cannot be swapped out mid-session. Never caches blockchain traffic.
-const CACHE = 'fidelock-1.2.1';
+const CACHE = 'fidelock-1.3.0';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.webmanifest',
   'js/app.js', 'js/ui.js', 'js/storage.js',
   'js/core/bytes.js', 'js/core/hash.js', 'js/core/secp256k1.js', 'js/core/encoding.js', 'js/core/bip32.js',
   'js/core/networks.js', 'js/core/chacha.js', 'js/core/tx.js', 'js/core/walletfile.js', 'js/core/esplora.js',
-  'js/core/engine.js', 'js/core/qr.js', 'js/core/price.js', 'js/core/psbt.js',
+  'js/core/engine.js', 'js/core/qr.js', 'js/core/price.js', 'js/core/psbt.js', 'js/core/notes.js',
 ];
 
 self.addEventListener('install', (e) => {

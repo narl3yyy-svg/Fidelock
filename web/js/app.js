@@ -14,8 +14,9 @@ import { qrSvg } from './core/qr.js';
 import { estimateVsize } from './core/tx.js';
 import { fetchUsdPrice, formatUsd, saneUsd } from './core/price.js';
 import { decodePsbt, encodePsbt, psbtTxid } from './core/psbt.js';
+import { openNotes, sealNotes, cleanNote, historyCsv, MAX_NOTE } from './core/notes.js';
 
-export const VERSION = '1.2.1';
+export const VERSION = '1.3.0';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -184,7 +185,7 @@ function lock() {
   closeSheet();
   if (S.engine) S.engine.lock();
   if (S.live) { wipe(S.live.liveSeed); wipe(S.live.liveKey); }
-  Object.assign(S, { live: null, engine: null, fees: null, syncError: null, syncing: false });
+  Object.assign(S, { live: null, engine: null, fees: null, syncError: null, syncing: false, notes: null });
   clearTimeout(lockTimer);
   route();
 }
@@ -451,6 +452,7 @@ function servers() {
 }
 function startSession() {
   S.engine = new Engine({ net: S.live.net, liveSeed: S.live.liveSeed, vaultPub: S.live.vaultPub, esplora: new Esplora(servers()) });
+  S.notes = openNotes(S.prefs.notes && S.prefs.notes[S.file.id], S.live.liveSeed, S.file.id);
   armLock();
   renderHome();
   refresh();
@@ -546,13 +548,26 @@ function activity() {
     const { title, amt, ic } = describeTx(t);
     const canChange = !t.confirmed && S.engine.replaceable(t).ok;
     const status = t.confirmed ? when(t.time) : canChange ? 'Pending · tap to speed up' : 'Pending';
+    const memo = S.notes && S.notes[t.txid];
     const body = [h('div', { class: 'ico' }, icon(t.confirmed ? ic : 'clock')),
-      h('div', { class: 'main' }, h('div', { class: 'title' }, title), h('div', { class: 'when' }, status)),
+      h('div', { class: 'main' }, h('div', { class: 'title' }, title), h('div', { class: 'when' }, memo ? `${status} · ${memo}` : status)),
       h('div', { class: 'amt' + (amt > 0 && !t.kind.startsWith('to-') ? ' pos' : '') }, t.kind && t.kind.startsWith('to-') ? fmtSats(Math.abs(amt)) : fmtSats(amt, undefined, true))];
-    if (!t.confirmed) return h('a', { class: 'row tx', href: '#', onclick: (ev) => { ev.preventDefault(); openPayment(t); } }, body);
-    return h('a', { class: 'row tx', href: `${net.explorer}/tx/${t.txid}`, target: '_blank', rel: 'noopener noreferrer' }, body);
+    return h('a', { class: 'row tx', href: '#', onclick: (ev) => { ev.preventDefault(); openPayment(t); } }, body);
   });
-  return h('div', { class: 'card list' }, rows);
+  return h('div', { class: 'card list' }, rows,
+    items.length > 50 ? h('div', { class: 'empty small' }, `Showing the latest 50 of ${items.length}. Settings → History exports them all.`) : null);
+}
+
+// Saves (or, when empty, removes) the private note for a payment.
+async function setNote(txid, text) {
+  if (!S.notes || !S.live) return;
+  const note = cleanNote(text);
+  if (note) S.notes[txid] = note; else delete S.notes[txid];
+  S.prefs.notes = { ...(S.prefs.notes || {}), [S.file.id]: sealNotes(S.notes, S.live.liveSeed, S.file.id) };
+  await savePrefs();
+}
+function noteInput(value = '') {
+  return h('input', { class: 'input', maxlength: MAX_NOTE, value, placeholder: 'For example: rent, or bought from Sam', autocomplete: 'off' });
 }
 
 function describeTx(t) {
@@ -565,22 +580,34 @@ function describeTx(t) {
 const withUsd = (sats) => fmtSats(sats) + (fmtUsd(sats) ? ` · ≈ ${fmtUsd(sats)}` : '');
 
 // ---------- pending payment: speed up or cancel ----------
-function openPayment(t, sh = sheet('Pending payment')) {
+function openPayment(t, sh = sheet(t.confirmed ? 'Payment' : 'Pending payment')) {
   const net = getNetwork(S.file.network);
-  const r = S.engine.replaceable(t);
+  const r = t.confirmed ? { ok: false } : S.engine.replaceable(t);
   const { title, amt } = describeTx(t);
-  if (t.kind === 'self') sh.body.closest('.sheet').querySelector('h2').textContent = 'Pending cancel';
+  if (t.kind === 'self' && !t.confirmed) sh.body.closest('.sheet').querySelector('h2').textContent = 'Pending cancel';
+  const memo = noteInput((S.notes && S.notes[t.txid]) || '');
+  const saved = h('span', { class: 'small muted' });
+  const saveNote = h('button', { class: 'btn secondary small', onclick: async () => {
+    await setNote(t.txid, memo.value);
+    memo.value = (S.notes && S.notes[t.txid]) || '';
+    saved.textContent = memo.value ? 'Saved' : 'Removed';
+    renderHome();
+  } }, 'Save note');
   const vsize = t.raw && t.raw.weight ? Math.ceil(t.raw.weight / 4) : 0;
   const outgoing = t.kind !== 'received';
   sh.set(
     h('div', { class: 'card' },
-      kv('Payment', title),
+      kv('Type', title),
       t.kind === 'self'
         ? kv('Coming back to you', withUsd(t.raw ? t.raw.vout.reduce((s, o) => s + o.value, 0) : 0))
         : kv('Amount', withUsd(Math.abs(t.kind === 'sent' ? t.external || -amt : amt))),
       outgoing ? kv('Network fee paid', withUsd(t.fee) + (vsize ? ` (${Math.round((t.fee / vsize) * 10) / 10} sat/vB)` : '')) : null,
-      kv('Status', 'Waiting for confirmation')),
-    r.ok
+      kv('Status', t.confirmed ? `Confirmed · ${new Date(t.time * 1000).toLocaleString()}` : 'Waiting for confirmation'),
+      h('div', { class: 'kv', style: 'display:block' }, h('span', { class: 'k' }, 'Transaction ID'),
+        h('div', { class: 'mono small', style: 'word-break:break-all;margin-top:4px' }, t.txid))),
+    h('label', { class: 'field' }, h('span', null, 'Note (private: only on this device, encrypted)'), memo),
+    h('div', { class: 'input-row' }, saveNote, saved),
+    t.confirmed ? null : r.ok
       ? note('', t.kind === 'sent'
         ? 'Taking too long? Pay a higher fee to speed it up, or cancel it to get the coins back. Either works only until the payment confirms.'
         : t.kind === 'self'
@@ -588,6 +615,7 @@ function openPayment(t, sh = sheet('Pending payment')) {
           : 'Taking too long? Pay a higher fee to speed it up. This works only until it confirms.')
       : note('', r.why),
     r.ok ? h('button', { class: 'btn', onclick: () => openReplace(sh, t, false) }, icon('zap'), 'Speed up') : null,
+    h('button', { class: 'btn secondary', onclick: () => copyText(t.txid) }, icon('copy'), 'Copy transaction ID'),
     r.ok && t.kind === 'sent' ? h('button', { class: 'btn secondary', onclick: () => openReplace(sh, t, true) }, icon('x'), 'Cancel payment') : null,
     h('a', { class: 'btn secondary', href: `${net.explorer}/tx/${t.txid}`, target: '_blank', rel: 'noopener noreferrer' }, 'View on explorer'));
   loadPrice();
@@ -755,6 +783,10 @@ function reviewOnchain(sh, plan, back) {
   // groups with the start and end highlighted, and for larger amounts asks you to type
   // its last 4 characters, which a swapped address will not match.
   const external = !replacing && !own(plan.to);
+  const memo = replacing ? null : noteInput();
+  // The note to keep with the new transaction: what was typed, or, for a speed-up or
+  // cancel, the note of the payment it replaces.
+  const noteFor = () => (memo ? memo.value : (S.notes && S.notes[plan.replaces]) || '');
   const confirmIn = external && plan.amount >= CONFIRM_ADDRESS_FROM
     ? h('input', { class: 'input mono', maxlength: 4, autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', placeholder: '····' }) : null;
   const send = h('button', { class: 'btn ' + (plan.from === 'vault' ? 'vault' : 'live'), onclick: async () => {
@@ -776,6 +808,7 @@ function reviewOnchain(sh, plan, back) {
       } else signed = S.engine.signLive(plan);
       busy(send, 'Sending…');
       await S.engine.broadcast(signed);
+      if (cleanNote(noteFor())) await setNote(signed.txid, plan.cancel ? `Cancelled: ${noteFor()}` : noteFor());
       sh.set(h('div', { class: 'stack center' },
         h('div', { class: 'acct live' }, h('div', { class: 'dot', style: 'margin:8px auto' }, icon('check'))),
         h('h2', null, plan.cancel ? 'Cancel sent' : replacing ? 'Sped up' : plan.to === 'vault' ? 'Moved to your cold vault' : plan.to === 'live' ? 'Moved to your live wallet' : 'Sent'),
@@ -790,7 +823,7 @@ function reviewOnchain(sh, plan, back) {
   } }, plan.from === 'vault' ? icon('shield') : icon(replacing ? 'zap' : 'send'),
   plan.cancel ? 'Cancel payment now' : replacing ? 'Speed up now' : plan.to === 'live' || plan.to === 'vault' ? 'Move now' : 'Send now');
   const offlineBtn = plan.from === 'vault'
-    ? h('button', { class: 'btn secondary', onclick: () => exportForOffline(sh, plan) }, icon('file'), 'Sign on an offline computer instead') : null;
+    ? h('button', { class: 'btn secondary', onclick: () => exportForOffline(sh, plan, noteFor()) }, icon('file'), 'Sign on an offline computer instead') : null;
   if (replacing) {
     const orig = own(plan.original.to) || plan.original.to;
     sh.set(backBtn(back),
@@ -820,6 +853,7 @@ function reviewOnchain(sh, plan, back) {
     external ? note('warn', 'Compare the highlighted start and end with the address you were given. Some malware swaps copied addresses, and Bitcoin payments cannot be reversed.') : null,
     confirmIn ? h('label', { class: 'field' }, h('span', null, 'Type the last 4 characters of the address you were given'), confirmIn,
       h('p', { class: 'small muted', style: 'margin-top:6px' }, 'Asked for payments of 0.001 BTC or more. Read them from where you got the address, not from this screen.')) : null,
+    h('label', { class: 'field' }, h('span', null, 'Note (optional, private)'), memo),
     auth ? auth.el : null, err, send, offlineBtn);
 }
 const CONFIRM_ADDRESS_FROM = 100000; // sats (0.001 BTC)
@@ -957,8 +991,9 @@ async function scan() {
 // one checks the signatures and sends it. The key file never touches this computer.
 const acctName = (a) => (a === 'vault' ? 'cold vault' : 'live wallet');
 
-function exportForOffline(sh, plan) {
+function exportForOffline(sh, plan, memo = '') {
   const psbt = S.engine.exportPsbt(plan);
+  if (cleanNote(memo)) setNote(psbtTxid(psbt), plan.cancel ? `Cancelled: ${memo}` : memo);
   const name = `fidelock-unsigned-${psbtTxid(psbt).slice(0, 8)}.psbt`;
   downloadFile(name, encodePsbt(psbt), 'application/octet-stream');
   sh.set(
@@ -1202,7 +1237,15 @@ function openSettings() {
     h('button', { class: 'btn secondary', onclick: () => openSignOffline() }, icon('key'), 'Sign a payment file'),
     h('button', { class: 'btn secondary', onclick: () => openSendSigned() }, icon('upload'), 'Send a signed payment file'));
 
-  sh.set(backup, offline, display, security, server, about, remove);
+  const history = h('div', { class: 'card stack' }, h('h2', null, 'History'),
+    h('p', { class: 'muted small' }, 'Every payment with its date, amount, fee, transaction ID and your note, as a spreadsheet file (CSV). The file is not encrypted.'),
+    h('button', { class: 'btn secondary', onclick: () => {
+      if (!S.engine || !S.engine.lastSync) return toast('Wait until the blockchain check has finished.', true);
+      downloadFile(`fidelock-history-${new Date().toISOString().slice(0, 10)}.csv`, historyCsv(S.engine.history, S.notes || {}), 'text/csv');
+      toast(`Exported ${S.engine.history.length} payments`);
+    } }, icon('download'), 'Export history (CSV)'));
+
+  sh.set(backup, offline, history, display, security, server, about, remove);
 }
 
 function confirmRemove() {

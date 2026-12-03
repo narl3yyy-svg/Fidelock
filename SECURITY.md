@@ -15,6 +15,7 @@
 | Malware on your computer | **Not protected when you sign vault payments on that computer:** the vault key is decrypted there while you approve, so malware present at that moment could misuse it. **Protected with offline signing:** the key file never touches the online computer, and the offline computer shows where every coin goes (and checks that change comes back to your vault) before you sign, so a payment file changed by malware shows up. |
 | A changed payment file (offline signing) | Fidelock refuses coins that are not this wallet's and outputs that falsely claim to come back to it. Every signature commits to the amounts, and the online computer checks all signatures before sending. For 0.001 BTC or more, the offline computer asks for the address's last 4 characters. |
 | A changed copy of the hosted web app | A website can change the code it sends you at any visit. The desktop app only changes when you update it, so use it for savings. |
+| Someone reads your settings file | Payment notes are encrypted (XChaCha20-Poly1305, key derived from your live wallet's secret) and never leave your device. The CSV history export is a plain file: keep it as private as a bank statement. |
 | Other pages on the same website (web app) | Strict Content-Security-Policy, no inline scripts, no external code. Host on a dedicated subdomain (see docs/HOSTING.md). |
 
 ## Your part

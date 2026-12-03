@@ -24,6 +24,7 @@ const G = await core('engine.js');
 const Q = await core('qr.js');
 const PR = await core('price.js');
 const PS = await core('psbt.js');
+const NT = await core('notes.js');
 const { bytesToHex: hx, hexToBytes: bx, randomBytes, utf8 } = B;
 
 let passed = 0, failed = 0;
@@ -455,6 +456,55 @@ await test('engine: quick first scan, then full scan', async () => {
   eq(eng.live.confirmed, 13000, 'an ordinary refresh never reuses old answers');
 });
 
+// A small history covering every kind of payment (also used for the Python CSV cross-check).
+const T1 = 'a1'.repeat(32), T2 = 'b2'.repeat(32), T3 = 'c3'.repeat(32), T4 = 'd4'.repeat(32), T5 = 'e5'.repeat(32);
+const SAMPLE_HISTORY = [
+  { txid: T1, kind: 'received', live: 150000, vault: 0, external: 0, fee: 141, confirmed: true, time: 1796000000 },
+  { txid: T2, kind: 'sent', live: -50141, vault: 0, external: 50000, fee: 141, confirmed: true, time: 1796003600 },
+  { txid: T3, kind: 'to-vault', live: -40110, vault: 40000, external: 0, fee: 110, confirmed: true, time: 1796007200 },
+  { txid: T4, kind: 'to-live', live: 10000, vault: -10200, external: 0, fee: 200, confirmed: false, time: 1796010800 },
+  { txid: T5, kind: 'self', live: -300, vault: 0, external: 0, fee: 300, confirmed: false, time: 1796010900 },
+];
+const SAMPLE_NOTES = { [T1]: 'salary, "December"', [T2]: '=HYPERLINK("x") rent' };
+
+await test('notes: sealed, private to the wallet, cleaned', () => {
+  const seed = randomBytes(32);
+  const box = NT.sealNotes({ [T1]: 'rent' }, seed, 'wallet-a');
+  ok(!JSON.stringify(box).includes('rent'), 'not readable in the settings');
+  eq(NT.openNotes(box, seed, 'wallet-a')[T1], 'rent');
+  eq(Object.keys(NT.openNotes(box, seed, 'wallet-b')).length, 0, 'another wallet id cannot open them');
+  eq(Object.keys(NT.openNotes(box, randomBytes(32), 'wallet-a')).length, 0, 'another wallet cannot open them');
+  eq(Object.keys(NT.openNotes(null, seed, 'wallet-a')).length, 0);
+  eq(NT.cleanNote('  two\nlines\tand  spaces  '), 'two lines and spaces');
+  eq(NT.cleanNote('x'.repeat(500)).length, NT.MAX_NOTE);
+});
+
+await test('history export (CSV)', () => {
+  eq(NT.btcText(0), '0.00000000'); eq(NT.btcText(-50141), '-0.00050141'); eq(NT.btcText(2100000000000000), '21000000.00000000');
+  const lines = NT.historyCsv(SAMPLE_HISTORY, SAMPLE_NOTES).trim().split('\r\n');
+  eq(lines.length, 6);
+  eq(lines[0], '"Date (UTC)","Status","Type","Account","Amount (BTC)","Fee (BTC)","Change in wallet (BTC)","Transaction ID","Note"');
+  eq(lines[1], `"2026-11-30 00:53:20","Confirmed","Received","Live","0.00150000","","0.00150000","${T1}","salary, ""December"""`);
+  eq(lines[2], `"2026-11-30 01:53:20","Confirmed","Sent","Live","-0.00050000","0.00000141","-0.00050141","${T2}","'=HYPERLINK(""x"") rent"`);
+  ok(lines[3].includes('"Moved to cold vault","Live → Cold vault","0.00040000","0.00000110","-0.00000110"'), lines[3]);
+  ok(lines[4].includes('"Pending","Moved to live wallet","Cold vault → Live","0.00010000","0.00000200","-0.00000200"'), lines[4]);
+  ok(lines[5].includes('"Cancelled (returned)","Live","0.00000000","0.00000300","-0.00000300"'), lines[5]);
+});
+
+await test('engine: long histories are fetched in pages', async () => {
+  const live = await W.unlockLive(wallet, 'live password 1');
+  const chain = new FakeChain();
+  const eng = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: chain });
+  const a = eng.live.key(0, 0).address;
+  for (let i = 0; i < 60; i++) chain.fund(a, 1000 + i);
+  // the server sends 25 at a time, newest first
+  const all = () => [...chain._entry(a).txids].reverse().map((t) => chain.txmap.get(t));
+  chain.txs = async (addr) => (addr === a ? all().slice(0, 25) : []);
+  chain.txsChain = async (addr, last) => { const l = all(); const i = l.findIndex((t) => t.txid === last); return l.slice(i + 1, i + 26); };
+  await eng.sync();
+  eq(eng.history.length, 60, 'every transaction, not just the newest 25');
+});
+
 // A funded engine for the offline-signing tests, plus a second engine from the same
 // wallet file with no blockchain access, standing in for the offline computer.
 async function offlinePair() {
@@ -545,6 +595,10 @@ if (process.argv.includes('--export')) {
     live0: eng.live.key(0, 0).address, live_change0: eng.live.key(1, 0).address, vault0: eng.vault.key(0, 0).address,
     signed_hex: direct.hex, txid: direct.txid,
   }));
+  // Notes sealed by the web app, and the web app's CSV for a sample history.
+  fs.writeFileSync(path.join(out, 'js-notes.json'), JSON.stringify({ box: NT.sealNotes({ [T1]: 'from the web app' }, l1.liveSeed, wallet.id), id: wallet.id }));
+  fs.writeFileSync(path.join(out, 'js-history.json'), JSON.stringify({ history: SAMPLE_HISTORY, notes: SAMPLE_NOTES }));
+  fs.writeFileSync(path.join(out, 'js-history.csv'), NT.historyCsv(SAMPLE_HISTORY, SAMPLE_NOTES));
 }
 
 // Open a wallet written by the Python app (tests/run_all.sh runs Python first).
@@ -577,6 +631,12 @@ if (process.argv.includes('--import')) {
     const { psbt } = await peng.signPsbt(PS.decodePsbt(raw), f, pl, 'python vault pw', mat);
     const exp = JSON.parse(fs.readFileSync(path.join(dir, 'py-expected.json'), 'utf8'));
     eq(PS.extractTransaction(psbt).hex, exp.signed_hex);
+  });
+  await test('notes from the Python app', async () => {
+    const f = W.parseWalletFile(fs.readFileSync(path.join(dir, 'py-wallet.fidelock'), 'utf8'));
+    const pl = await W.unlockLive(f, 'python password');
+    const box = JSON.parse(fs.readFileSync(path.join(dir, 'py-notes.json'), 'utf8'));
+    eq(NT.openNotes(box, pl.liveSeed, f.id)[T2], 'from the command line');
   });
 }
 

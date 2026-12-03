@@ -12,6 +12,7 @@ from .esplora import Esplora
 from .price import fetch_usd_price, format_usd
 from .engine import Engine
 from .psbt import decode_psbt, encode_psbt
+from .notes import open_notes, seal_notes, clean_note, history_csv
 from .store import wallet_path, read_text, atomic_write, set_aside, load_prefs, save_prefs, copy_verified, data_dir
 from .walletfile import (create_wallet, parse_wallet_file, serialize_wallet_file, unlock_live, make_keyfile,
                          keyfile_material, new_keyfile_material, WrongSecretError, MIN_PASSWORD)
@@ -430,8 +431,37 @@ def cmd_move(ctx, a):
     _review_and_send(ctx, eng, plan, a.keyfile)
 
 
+def _notes(ctx):
+    return open_notes((ctx.prefs.get("notes") or {}).get(ctx.file["id"]), ctx.live.live_seed, ctx.file["id"])
+
+
+def cmd_note(ctx, a):
+    """Adds, changes or (with an empty text) removes the private note of a payment."""
+    eng = ctx.engine()
+    item = eng.find(a.txid)
+    notes = _notes(ctx)
+    text = clean_note(" ".join(a.text))
+    if text:
+        notes[item["txid"]] = text
+    else:
+        notes.pop(item["txid"], None)
+    ctx.prefs.setdefault("notes", {})[ctx.file["id"]] = seal_notes(notes, ctx.live.live_seed, ctx.file["id"])
+    save_prefs(ctx.prefs)
+    print(green("Note saved: ") + text if text else "Note removed.")
+
+
 def cmd_history(ctx, a):
     eng = ctx.engine()
+    notes = _notes(ctx)
+    if a.csv:
+        path = os.path.expanduser(a.csv)
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(history_csv(eng.history, notes))
+        except OSError as e:
+            raise Fail(f"Cannot write {a.csv}: {e.strerror}")
+        print(green(f"Exported {len(eng.history)} payments: ") + path + dim(" (not encrypted)"))
+        return
     if not eng.history:
         print("No activity yet.")
     labels = {"to-vault": "Moved to vault", "to-live": "Moved to live", "received": "Received", "sent": "Sent", "self": "Cancelled"}
@@ -439,7 +469,9 @@ def cmd_history(ctx, a):
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(t["time"])) if t["confirmed"] else orange("pending         ")
         amt = abs(t["vault"]) if t["kind"] == "to-vault" else abs(t["live"]) if t["kind"] == "to-live" else t["live"] + t["vault"]
         shown = sats(amt) if t["kind"].startswith("to-") else sats(amt, True)
-        print(f"{when}  {labels[t['kind']]:<15} {(green(shown) if amt > 0 and not t['kind'].startswith('to-') else shown):>22}  {dim(t['txid'][:16] + '…')}")
+        memo = notes.get(t["txid"])
+        print(f"{when}  {labels[t['kind']]:<15} {(green(shown) if amt > 0 and not t['kind'].startswith('to-') else shown):>22}  {dim(t['txid'][:16] + '…')}"
+              + (f"  {memo}" if memo else ""))
     if any(not t["confirmed"] and eng.replaceable(t)[0] for t in eng.history[: a.limit]):
         print(dim("\nA pending payment taking too long? fidelock speedup <id> pays a higher fee; fidelock cancel <id> gets the coins back."))
 
@@ -557,8 +589,14 @@ def build_parser():
     s = sub.add_parser("broadcast", help="check a signed payment file and send it")
     s.add_argument("file", help="the signed .psbt payment file")
     s.set_defaults(fn=cmd_broadcast)
-    s = sub.add_parser("history", help="recent activity")
-    s.add_argument("-n", "--limit", type=int, default=25); s.set_defaults(fn=cmd_history)
+    s = sub.add_parser("history", help="recent activity (with your notes)")
+    s.add_argument("-n", "--limit", type=int, default=25)
+    s.add_argument("--csv", metavar="FILE", help="export every payment to a spreadsheet file (CSV) instead")
+    s.set_defaults(fn=cmd_history)
+    s = sub.add_parser("note", help="add or change the private note of a payment (no text removes it)")
+    s.add_argument("txid", help="the payment's id from fidelock history (the first 8 or more characters are enough)")
+    s.add_argument("text", nargs="*", help="the note")
+    s.set_defaults(fn=cmd_note)
     s = sub.add_parser("backup", help="copy the wallet file to one or more places and check each copy")
     s.add_argument("destinations", nargs="+"); s.set_defaults(fn=cmd_backup)
     s = sub.add_parser("verify", help="check that a backup copy opens")

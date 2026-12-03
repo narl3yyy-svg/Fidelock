@@ -84,6 +84,8 @@ export class Esplora {
   address(addr) { return this.getJSON(`/address/${encodeURIComponent(addr)}`); }
   utxos(addr) { return this.getJSON(`/address/${encodeURIComponent(addr)}/utxo`); }
   txs(addr) { return this.getJSON(`/address/${encodeURIComponent(addr)}/txs`); }
+  // The next 25 confirmed transactions, older than lastTxid.
+  txsChain(addr, lastTxid) { return this.getJSON(`/address/${encodeURIComponent(addr)}/txs/chain/${encodeURIComponent(lastTxid)}`); }
   async tipHeight() {
     const h = Number(await this.getText('/blocks/tip/height'));
     if (!Number.isSafeInteger(h) || h < 0) throw new Error('Invalid block height from server.');
