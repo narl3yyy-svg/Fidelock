@@ -9,6 +9,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 TIMEOUT = 6
+# A server answer larger than this is refused instead of read into memory. Real answers
+# are far smaller (an address's transaction list is at most a few hundred KB).
+MAX_RESPONSE = 8 * 1024 * 1024
 USER_AGENT = "Fidelock"
 
 
@@ -16,6 +19,13 @@ USER_AGENT = "Fidelock"
 def round_fee_rate(v):
     """Rounds a fee rate to 0.1 sat/vB, as mempool.space shows it, between 0.1 and 1000."""
     return min(1000.0, max(0.1, math.floor(v * 10 + 0.5) / 10))
+
+
+def _read_limited(resp, limit=MAX_RESPONSE):
+    body = resp.read(limit + 1)
+    if len(body) > limit:
+        raise IOError("The server's answer was too large.")
+    return body
 
 
 class Esplora:
@@ -42,9 +52,9 @@ class Esplora:
                                      method="POST" if data is not None else "GET")
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                return r.status, r.read()
+                return r.status, _read_limited(r)
         except urllib.error.HTTPError as e:
-            return e.code, e.read()
+            return e.code, _read_limited(e, 4096)
 
     def _request(self, path):
         last = None

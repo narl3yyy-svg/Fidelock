@@ -1,5 +1,7 @@
 """secp256k1: public keys and ECDSA signatures (RFC 6979, low-S)."""
 
+from functools import lru_cache
+
 from .crypto import hmac_sha256
 
 P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
@@ -40,6 +42,66 @@ def _add(p1, p2):
     return X3, (R * (V - X3) - S1 * HHH) % P, Z1 * Z2 * H % P
 
 
+def _add_affine(p1, x2, y2):
+    """Adds a point with Z = 1 to a Jacobian point (fewer multiplications than _add)."""
+    X1, Y1, Z1 = p1
+    if Z1 == 0:
+        return x2, y2, 1
+    Z1Z1 = Z1 * Z1 % P
+    U2, S2 = x2 * Z1Z1 % P, y2 * Z1 * Z1Z1 % P
+    if X1 == U2:
+        return _dbl(p1) if Y1 == S2 else INF
+    H, R = (U2 - X1) % P, (S2 - Y1) % P
+    HH = H * H % P
+    HHH = H * HH % P
+    V = X1 * HH % P
+    X3 = (R * R - HHH - 2 * V) % P
+    return X3, (R * (V - X3) - Y1 * HHH) % P, Z1 * H % P
+
+
+_G_TABLE = None
+
+
+def _g_table():
+    """j * 16^i * G for i < 64 and 1 <= j < 16, in affine form, built once on first use."""
+    global _G_TABLE
+    if _G_TABLE is None:
+        pts, base = [], G
+        for _ in range(64):
+            acc = base
+            for _ in range(15):
+                pts.append(acc)
+                acc = _add(acc, base)
+            base = acc
+        # one inversion for all points (Montgomery's trick)
+        prefix, run = [], 1
+        for p in pts:
+            prefix.append(run)
+            run = run * p[2] % P
+        inv_run = pow(run, -1, P)
+        table = [None] * len(pts)
+        for i in range(len(pts) - 1, -1, -1):
+            zi = inv_run * prefix[i] % P
+            inv_run = inv_run * pts[i][2] % P
+            zi2 = zi * zi % P
+            table[i] = (pts[i][0] * zi2 % P, pts[i][1] * zi2 * zi % P)
+        _G_TABLE = table
+    return _G_TABLE
+
+
+def _mul_g(k):
+    """k * G with the fixed-base table: at most 64 mixed additions, no doublings."""
+    k %= N
+    t, r, i = _g_table(), INF, 0
+    while k:
+        nib = k & 15
+        if nib:
+            r = _add_affine(r, *t[i * 15 + nib - 1])
+        k >>= 4
+        i += 1
+    return r
+
+
 def _mul(pt, k):
     k %= N
     r, q = INF, pt
@@ -68,6 +130,12 @@ def _lift_x(x):
     if y * y % P != c:
         raise ValueError("x is not on the curve")
     return x, (y if y % 2 == 0 else P - y)
+
+
+@lru_cache(maxsize=32)
+def _decode_cached(b: bytes):
+    """Every address of an account comes from the same chain key: decode it once."""
+    return decode_point(b)
 
 
 def decode_point(b: bytes):
@@ -100,7 +168,7 @@ def _priv_int(priv):
 
 
 def get_public_key(priv: bytes) -> bytes:
-    return encode_point(_affine(_mul(G, _priv_int(priv))))
+    return encode_point(_affine(_mul_g(_priv_int(priv))))
 
 
 def private_add(priv: bytes, tweak: bytes) -> bytes:
@@ -117,8 +185,8 @@ def public_add_tweak(pub: bytes, tweak: bytes) -> bytes:
     t = int.from_bytes(tweak, "big")
     if t >= N:
         raise ValueError("tweak out of range")
-    x, y = decode_point(pub)
-    r = _affine(_add((x, y, 1), _mul(G, t)))
+    x, y = _decode_cached(bytes(pub))
+    r = _affine(_add_affine(_mul_g(t), x, y))
     if r is None:
         raise ValueError("derived key is infinity")
     return encode_point(r)
@@ -147,7 +215,7 @@ def ecdsa_sign(h: bytes, priv: bytes):
     d = _priv_int(priv)
     z = int.from_bytes(h, "big")
     for k in _rfc6979(priv, h):
-        r = _affine(_mul(G, k))[0] % N
+        r = _affine(_mul_g(k))[0] % N
         if r == 0:
             continue
         s = pow(k, -1, N) * (z + r * d) % N
@@ -163,11 +231,11 @@ def ecdsa_verify(sig, h: bytes, pub: bytes) -> bool:
     if not (0 < r < N and 0 < s < N):
         return False
     try:
-        Q = decode_point(pub)
+        Q = _decode_cached(bytes(pub))
     except ValueError:
         return False
     w = pow(s, -1, N)
-    R = _affine(_add(_mul(G, int.from_bytes(h, "big") * w % N), _mul((Q[0], Q[1], 1), r * w % N)))
+    R = _affine(_add(_mul_g(int.from_bytes(h, "big") * w % N), _mul((Q[0], Q[1], 1), r * w % N)))
     return R is not None and R[0] % N == r
 
 

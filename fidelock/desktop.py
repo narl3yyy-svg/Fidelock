@@ -53,6 +53,7 @@ def make_handler(root, port):
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = "Fidelock"
         sys_version = ""
+        timeout = 15  # a connection that stalls is closed instead of holding a thread forever
 
         def log_message(self, *args):
             pass

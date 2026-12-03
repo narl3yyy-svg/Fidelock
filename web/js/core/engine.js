@@ -8,7 +8,25 @@ import { buildTransaction, buildReplacement, signTransaction, estimateVsize, ver
 import { isSigned, extractTransaction, psbtTxid } from './psbt.js';
 import { accountPath, unlockVault } from './walletfile.js';
 
-const GAP = { 0: 20, 1: 10 };  // receive chain, change chain (full scan)
+// Servers send far more per transaction than Fidelock uses (scripts as text, signatures,
+// sizes, block hashes). Keeping only what is used makes the cached history several
+// times smaller.
+function slimTx(t) {
+  const st = t.status || {};
+  return {
+    txid: t.txid, fee: t.fee, weight: t.weight,
+    status: { confirmed: !!st.confirmed, block_time: st.block_time },
+    vin: (t.vin || []).map((v) => ({
+      txid: v.txid, vout: v.vout, sequence: v.sequence,
+      prevout: v.prevout ? { scriptpubkey_address: v.prevout.scriptpubkey_address, value: v.prevout.value } : null,
+    })),
+    vout: (t.vout || []).map((o) => ({ scriptpubkey: o.scriptpubkey, scriptpubkey_address: o.scriptpubkey_address, value: o.value })),
+  };
+}
+const slimUtxo = (u) => ({ txid: u.txid, vout: u.vout, value: u.value, status: { confirmed: !!(u.status && u.status.confirmed) } });
+
+const GAP = { 0: 20, 1: 10 };
+const INFO_TTL_MS = 10000;  // receive chain, change chain (full scan)
 const QUICK = { 0: 3, 1: 2 };  // quick refresh look-ahead
 
 class Account {
@@ -53,6 +71,7 @@ export class Engine {
     this.history = [];
     this.lastSync = 0;
     this.addrCache = new Map();
+    this.infoCache = new Map();
   }
 
   account(name) {
@@ -64,6 +83,10 @@ export class Engine {
   lock() {
     if (this.live.node.privateKey) wipe(this.live.node.privateKey);
     this.live.node = neuter(this.live.node);
+    this.closed = true; // a sync still running stops at its next step
+    this.addrCache.clear();
+    this.infoCache.clear();
+    this.history = [];
   }
 
   // Scans one chain of addresses. `lookahead` is how many unused addresses in a row
@@ -71,13 +94,17 @@ export class Engine {
   // (Fidelock only ever hands out the first unused address, so new coins can only
   // land there). Coins and history are only downloaded again for addresses whose
   // totals changed since the last scan.
-  async _scanChain(acct, chain, seen, lookahead) {
+  // knownUsed: the highest index found in use before. A quick scan always goes at least
+  // that far, so coins on an address after a run of unused ones are never dropped.
+  async _scanChain(acct, chain, seen, lookahead, reuse = false, knownUsed = -1) {
     let index = 0, gap = 0;
     const found = [];
-    while (gap < lookahead) {
+    while (gap < lookahead || index <= knownUsed) {
+      if (this.closed) throw new Error('The wallet was locked.');
       const batch = [];
-      for (let i = 0; i < Math.min(5, lookahead - gap); i++) batch.push(acct.key(chain, index + i));
-      const infos = await Promise.all(batch.map((k) => this.esplora.address(k.address)));
+      const n = gap < lookahead ? Math.min(5, lookahead - gap) : Math.min(5, knownUsed - index + 1);
+      for (let i = 0; i < n; i++) batch.push(acct.key(chain, index + i));
+      const infos = await Promise.all(batch.map((k) => this._addressInfo(k.address, reuse)));
       for (let i = 0; i < batch.length; i++) {
         const k = batch[i], info = infos[i];
         const cs = info.chain_stats, ms = info.mempool_stats;
@@ -97,7 +124,7 @@ export class Engine {
       // or cancel leaves the address totals unchanged, so its signature alone cannot tell.
       if (!entry || entry.sig !== sig || entry.pending) {
         const [utxos, txs] = await Promise.all([balance > 0 ? this.esplora.utxos(k.address) : [], this.esplora.txs(k.address)]);
-        entry = { sig, utxos, txs, pending: txs.some((t) => !t.status || !t.status.confirmed) };
+        entry = { sig, utxos: utxos.map(slimUtxo), txs: txs.map(slimTx), pending: txs.some((t) => !t.status || !t.status.confirmed) };
         this.addrCache.set(k.address, entry);
       }
       for (const u of entry.utxos) {
@@ -107,15 +134,29 @@ export class Engine {
     }));
   }
 
-  // full: scan the whole gap limit (on unlock and manual refresh).
-  async sync(full = true) {
+  // Address totals. Only the full scan that directly follows the quick first scan reuses
+  // answers (a few seconds old at most); every other scan asks the server again.
+  async _addressInfo(address, reuse) {
+    const hit = reuse && this.infoCache.get(address);
+    if (hit && Date.now() - hit.at < INFO_TTL_MS) return hit.info;
+    const info = await this.esplora.address(address);
+    this.infoCache.set(address, { info, at: Date.now() });
+    return info;
+  }
+
+  // full: scan the whole gap limit (on unlock and manual refresh). quickFirst: a quick
+  // look-ahead even on the first scan, to show balances sooner (a full scan follows).
+  async sync(full = true, quickFirst = false, reuseRecent = false) {
     const seen = new Map();
     const next = { live: new Account('live', this.live.node, this.net), vault: new Account('vault', this.vault.node, this.net) };
     next.live.cache = this.live.cache;
     next.vault.cache = this.vault.cache;
-    const quick = !full && this.lastSync > 0;
+    const quick = quickFirst || (!full && this.lastSync > 0);
     const look = (chain) => (quick ? QUICK[chain] : GAP[chain]);
-    await Promise.all([0, 1].flatMap((c) => [this._scanChain(next.live, c, seen, look(c)), this._scanChain(next.vault, c, seen, look(c))]));
+    await Promise.all([0, 1].flatMap((c) => [
+      this._scanChain(next.live, c, seen, look(c), reuseRecent, this.live.used[c]),
+      this._scanChain(next.vault, c, seen, look(c), reuseRecent, this.vault.used[c]),
+    ]));
     for (const a of [next.live, next.vault]) {
       for (const u of a.utxos) { if (u.confirmed) a.confirmed += u.value; else a.pending += u.value; }
     }

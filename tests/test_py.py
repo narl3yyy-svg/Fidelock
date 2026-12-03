@@ -444,6 +444,20 @@ def offline_signing_round_trip():
     move = online.plan("vault", "live", 100000, 1)
     eq(offline.inspect_psbt(online.export_psbt(move))["to"], "live")
 
+
+@test
+def quick_refresh_keeps_coins_after_a_gap():
+    live = WALLET["live"]
+    chain = FakeChain()
+    eng = G.Engine(live.net, live.live_seed, live.vault_pub, chain)
+    chain.fund(eng.live.key(0, 0)["address"], 5000)
+    chain.fund(eng.live.key(0, 12)["address"], 7000)
+    eng.sync()
+    eq(eng.live.confirmed, 12000)
+    chain.fund(eng.live.key(0, 1)["address"], 1000)
+    eng.sync(full=False)
+    eq(eng.live.confirmed, 13000, "quick refresh")
+
 def cross(d):
     @test
     def opens_wallet_made_by_web_app():

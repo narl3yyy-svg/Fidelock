@@ -15,7 +15,7 @@ import { estimateVsize } from './core/tx.js';
 import { fetchUsdPrice, formatUsd, saneUsd } from './core/price.js';
 import { decodePsbt, encodePsbt, psbtTxid } from './core/psbt.js';
 
-export const VERSION = '1.2.0';
+export const VERSION = '1.2.1';
 
 const app = document.getElementById('app');
 const store = openStore();
@@ -184,7 +184,7 @@ function lock() {
   closeSheet();
   if (S.engine) S.engine.lock();
   if (S.live) { wipe(S.live.liveSeed); wipe(S.live.liveKey); }
-  Object.assign(S, { live: null, engine: null, fees: null, syncError: null });
+  Object.assign(S, { live: null, engine: null, fees: null, syncError: null, syncing: false });
   clearTimeout(lockTimer);
   route();
 }
@@ -457,18 +457,30 @@ function startSession() {
   openPendingPayment();
 }
 
+// A refresh belongs to the engine it started with: if the wallet is locked (and maybe
+// unlocked again) meanwhile, its results are dropped and it does not block the next one.
 async function refresh(full = true) {
-  if (!S.engine || S.syncing) return;
+  const eng = S.engine;
+  if (!eng || eng.refreshing) return;
+  eng.refreshing = true;
   S.syncing = true;
   renderHome();
-  const tasks = [
-    S.engine.sync(full).then(() => { S.syncError = null; }).catch((e) => { S.syncError = e.message; }),
-    S.engine.esplora.feeRates().then((f) => { S.fees = f; }).catch(() => {}),
-    loadPrice(full),
-  ];
-  await Promise.all(tasks);
+  let error = null, fees = null;
+  const side = Promise.all([eng.esplora.feeRates().then((f) => { fees = f; }).catch(() => {}), loadPrice(full)]);
+  // First scan after unlocking: a quick pass shows balances in about half the time, then
+  // the full scan (every address up to the gap limit) finishes in the background.
+  let quickDone = false;
+  if (full && !eng.lastSync) {
+    try { await eng.sync(false, true); quickDone = true; } catch { /* the full scan below reports errors */ }
+    if (S.engine === eng && eng.lastSync) renderHome();
+  }
+  await Promise.all([eng.sync(full, false, quickDone).catch((e) => { error = e.message; }), side]);
+  eng.refreshing = false;
+  if (S.engine !== eng) return;
   S.syncing = false;
-  if (S.engine) renderHome();
+  S.syncError = error;
+  if (fees) S.fees = fees;
+  renderHome();
 }
 setInterval(() => { if (S.engine && document.visibilityState === 'visible' && !document.querySelector('.overlay')) refresh(false); }, 90000);
 setInterval(() => { if (store.heartbeat) store.heartbeat(); }, 10000);
@@ -505,7 +517,7 @@ function renderHome() {
         h('div', { class: 'label' }, 'Total balance'),
         h('div', { class: 'amount' }, synced ? fmtSats(total) : '…'),
         totalUsd ? h('div', { class: 'usd' }, '≈ ' + totalUsd) : null,
-        h('div', { class: 'sub' }, !synced ? 'Checking the blockchain…' : pending ? `${fmtSats(pending, undefined, true)} waiting for confirmation` : 'All confirmed'),
+        h('div', { class: 'sub' }, !synced ? 'Checking the blockchain…' : pending ? `${fmtSats(pending, undefined, true)} waiting for confirmation` : S.syncing ? 'Checking for updates…' : 'All confirmed'),
         fmtUsd(1e8) ? h('div', { class: 'sub price' }, `1 BTC ≈ ${fmtUsd(1e8)}${S.usdSource ? ' · ' + S.usdSource : ''}`) : null),
       h('div', { class: 'actions' },
         h('button', { class: 'action', onclick: () => openReceive('live') }, icon('receive'), 'Receive'),
@@ -921,6 +933,8 @@ async function scan() {
   sh.set(video, h('p', { class: 'small muted center' }, 'Point the camera at a QR code.'));
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    // Closed while the camera was starting: the close handler ran before the stream existed.
+    if (!video.isConnected) { stream.getTracks().forEach((t) => t.stop()); return; }
     video.srcObject = stream;
     await video.play();
     const det = new window.BarcodeDetector({ formats: ['qr_code'] });

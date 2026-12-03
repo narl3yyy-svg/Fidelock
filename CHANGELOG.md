@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.2.1
+
+Speed, memory and stability. No change to wallet files or payments.
+
+* **Balance shows twice as fast after unlocking** (about 3.5 instead of 6.5 seconds with a
+  typical wallet): a quick first pass shows your balance, then the full check of every
+  address finishes in the background while the refresh icon spins.
+* **Less memory:** about 80 MB less for the desktop app (roughly 350 → 270 MB in total).
+  Key derivation was creating large amounts of short-lived data; elliptic-curve
+  multiplication now uses a precomputed table (2–5 times faster), SHA-512 no longer uses
+  big numbers (4 times faster key derivation), and stored transactions keep only the
+  fields Fidelock uses. Signing is about twice as fast.
+* Fixed: a quick refresh (every 90 seconds, and after sending) could leave out coins on an
+  address that came after a run of unused addresses until the next full refresh.
+* Fixed: locking during a refresh and unlocking right away could leave the balance
+  loading for up to 90 seconds.
+* Fixed: closing the QR scanner while the camera was still starting left the camera on.
+* Desktop app: a connection that stalls is closed after 15 seconds instead of holding a
+  thread. Command line: oversized server answers are refused instead of read into memory.
+* A 40-cycle soak test (refreshes, every sheet, lock/unlock) showed no memory growth.
+
 ## 1.2.0
 
 * **Offline (air-gapped) signing for the cold vault.** On the review screen of a vault

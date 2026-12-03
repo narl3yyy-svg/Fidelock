@@ -17,7 +17,7 @@ def fetch_usd_price():
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Fidelock"})
             with urllib.request.urlopen(req, timeout=8) as r:
-                usd = read(json.loads(r.read()))
+                usd = read(json.loads(r.read(65536)))
             if math.isfinite(usd) and 100 <= usd <= 100_000_000:
                 return usd, source
         except Exception:

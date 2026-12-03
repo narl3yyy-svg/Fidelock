@@ -122,6 +122,19 @@ await test('BIP143 sighash and signature', () => {
 });
 // Whole and fractional rates, down to the 0.1 sat/vB network minimum.
 const rateFor = (trial) => (trial % 3 === 0 ? [0.1, 0.5, 1.3, 2.7][trial % 4] : 1 + (trial % 30));
+await test('public keys and SHA-512 match OpenSSL (fast table and 32-bit SHA-512)', () => {
+  for (let i = 0; i < 300; i++) {
+    const priv = randomBytes(32);
+    if (!S.isValidPrivateKey(priv)) continue;
+    const ecdh = crypto.createECDH('secp256k1');
+    ecdh.setPrivateKey(Buffer.from(priv));
+    eq(hx(S.getPublicKey(priv)), ecdh.getPublicKey('hex', 'compressed'), 'public key');
+  }
+  for (const n of [0, 1, 111, 112, 127, 128, 239, 240, 1000]) {
+    const m = randomBytes(n);
+    eq(hx(H.sha512(m)), crypto.createHash('sha512').update(m).digest('hex'), 'sha512 len ' + n);
+  }
+});
 await test('coin selection and signing', () => {
   for (let trial = 0; trial < 40; trial++) {
     const keys = [...Array(1 + (trial % 6))].map(() => randomBytes(32));
@@ -417,6 +430,29 @@ await test('payment files: BIP174 test vectors', () => {
   eq(n, 12, 'valid vectors read');
   // base64 text works too
   eq(canon(PS.decodePsbt(new TextEncoder().encode(B.toBase64(bx(PV.cases[20].hex))))), canon(PS.decodePsbt(bx(PV.cases[20].hex))));
+});
+
+await test('engine: quick first scan, then full scan', async () => {
+  const live = await W.unlockLive(wallet, 'live password 1');
+  const chain = new FakeChain();
+  let calls = 0;
+  const address = chain.address.bind(chain);
+  chain.address = (a) => { calls++; return address(a); };
+  const eng = new G.Engine({ net: live.net, liveSeed: live.liveSeed, vaultPub: live.vaultPub, esplora: chain });
+  chain.fund(eng.live.key(0, 0).address, 5000);
+  chain.fund(eng.live.key(0, 12).address, 7000); // beyond the quick look-ahead
+  await eng.sync(false, true);
+  eq(eng.live.confirmed, 5000, 'quick pass sees the first coins');
+  const quickCalls = calls; calls = 0;
+  await eng.sync(true, false, true);
+  eq(eng.live.confirmed, 12000, 'full pass finds the rest');
+  const reusedCalls = calls; calls = 0;
+  await eng.sync(true);
+  ok(reusedCalls < calls, `the follow-up full scan reuses fresh answers (${reusedCalls} vs ${calls} requests)`);
+  ok(quickCalls < calls, 'the quick pass asks less');
+  chain.fund(eng.live.key(0, 1).address, 1000);
+  await eng.sync(false);
+  eq(eng.live.confirmed, 13000, 'an ordinary refresh never reuses old answers');
 });
 
 // A funded engine for the offline-signing tests, plus a second engine from the same

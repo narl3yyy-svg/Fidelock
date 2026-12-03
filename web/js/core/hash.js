@@ -78,36 +78,69 @@ export function sha256(msg) {
   return out;
 }
 
-const M64 = (1n << 64n) - 1n;
-const rotr64 = (x, n) => ((x >> n) | (x << (64n - n))) & M64;
+// SHA-512 on pairs of 32-bit halves (hi, lo): no BigInt and no allocation per round,
+// which matters because every BIP32 key derivation runs HMAC-SHA512.
+const K512H = new Int32Array(K512.map((k) => Number(k >> 32n) | 0));
+const K512L = new Int32Array(K512.map((k) => Number(k & 0xffffffffn) | 0));
+const H512H = new Int32Array(H512.map((k) => Number(k >> 32n) | 0));
+const H512L = new Int32Array(H512.map((k) => Number(k & 0xffffffffn) | 0));
+const WH = new Int32Array(80), WL = new Int32Array(80);
+const TWO32 = 0x100000000;
+
 export function sha512(msg) {
   const m = pad(msg, 128, 16);
-  const h = H512.slice();
-  const w = new Array(80);
-  const dv = new DataView(m.buffer);
+  const H = H512H.slice(), L = H512L.slice();
   for (let off = 0; off < m.length; off += 128) {
-    for (let i = 0; i < 16; i++) w[i] = dv.getBigUint64(off + i * 8, false);
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 8;
+      WH[i] = (m[j] << 24) | (m[j + 1] << 16) | (m[j + 2] << 8) | m[j + 3];
+      WL[i] = (m[j + 4] << 24) | (m[j + 5] << 16) | (m[j + 6] << 8) | m[j + 7];
+    }
     for (let i = 16; i < 80; i++) {
-      const s0 = rotr64(w[i - 15], 1n) ^ rotr64(w[i - 15], 8n) ^ (w[i - 15] >> 7n);
-      const s1 = rotr64(w[i - 2], 19n) ^ rotr64(w[i - 2], 61n) ^ (w[i - 2] >> 6n);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & M64;
+      let xh = WH[i - 15], xl = WL[i - 15];
+      // s0 = rotr 1 ^ rotr 8 ^ shr 7
+      const s0h = ((xh >>> 1) | (xl << 31)) ^ ((xh >>> 8) | (xl << 24)) ^ (xh >>> 7);
+      const s0l = ((xl >>> 1) | (xh << 31)) ^ ((xl >>> 8) | (xh << 24)) ^ ((xl >>> 7) | (xh << 25));
+      xh = WH[i - 2]; xl = WL[i - 2];
+      // s1 = rotr 19 ^ rotr 61 ^ shr 6
+      const s1h = ((xh >>> 19) | (xl << 13)) ^ ((xl >>> 29) | (xh << 3)) ^ (xh >>> 6);
+      const s1l = ((xl >>> 19) | (xh << 13)) ^ ((xh >>> 29) | (xl << 3)) ^ ((xl >>> 6) | (xh << 26));
+      const lo = (WL[i - 16] >>> 0) + (s0l >>> 0) + (WL[i - 7] >>> 0) + (s1l >>> 0);
+      WH[i] = (WH[i - 16] + s0h + WH[i - 7] + s1h + ((lo / TWO32) | 0)) | 0;
+      WL[i] = lo | 0;
     }
-    let [a, b, c, d, e, f, g, hh] = h;
+    let ah = H[0], bh = H[1], ch = H[2], dh = H[3], eh = H[4], fh = H[5], gh = H[6], hh = H[7];
+    let al = L[0], bl = L[1], cl = L[2], dl = L[3], el = L[4], fl = L[5], gl = L[6], hl = L[7];
     for (let i = 0; i < 80; i++) {
-      const S1 = rotr64(e, 14n) ^ rotr64(e, 18n) ^ rotr64(e, 41n);
-      const ch = (e & f) ^ (~e & M64 & g);
-      const t1 = (hh + S1 + ch + K512[i] + w[i]) & M64;
-      const S0 = rotr64(a, 28n) ^ rotr64(a, 34n) ^ rotr64(a, 39n);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) & M64;
-      hh = g; g = f; f = e; e = (d + t1) & M64; d = c; c = b; b = a; a = (t1 + t2) & M64;
+      // S1 = rotr 14 ^ rotr 18 ^ rotr 41
+      const S1h = ((eh >>> 14) | (el << 18)) ^ ((eh >>> 18) | (el << 14)) ^ ((el >>> 9) | (eh << 23));
+      const S1l = ((el >>> 14) | (eh << 18)) ^ ((el >>> 18) | (eh << 14)) ^ ((eh >>> 9) | (el << 23));
+      const chH = (eh & fh) ^ (~eh & gh), chL = (el & fl) ^ (~el & gl);
+      const lo1 = (hl >>> 0) + (S1l >>> 0) + (chL >>> 0) + (K512L[i] >>> 0) + (WL[i] >>> 0);
+      const t1h = (hh + S1h + chH + K512H[i] + WH[i] + ((lo1 / TWO32) | 0)) | 0, t1l = lo1 | 0;
+      // S0 = rotr 28 ^ rotr 34 ^ rotr 39
+      const S0h = ((ah >>> 28) | (al << 4)) ^ ((al >>> 2) | (ah << 30)) ^ ((al >>> 7) | (ah << 25));
+      const S0l = ((al >>> 28) | (ah << 4)) ^ ((ah >>> 2) | (al << 30)) ^ ((ah >>> 7) | (al << 25));
+      const majH = (ah & bh) ^ (ah & ch) ^ (bh & ch), majL = (al & bl) ^ (al & cl) ^ (bl & cl);
+      const lo2 = (S0l >>> 0) + (majL >>> 0);
+      const t2h = (S0h + majH + ((lo2 / TWO32) | 0)) | 0, t2l = lo2 | 0;
+      hh = gh; hl = gl; gh = fh; gl = fl; fh = eh; fl = el;
+      const lo3 = (dl >>> 0) + (t1l >>> 0);
+      eh = (dh + t1h + ((lo3 / TWO32) | 0)) | 0; el = lo3 | 0;
+      dh = ch; dl = cl; ch = bh; cl = bl; bh = ah; bl = al;
+      const lo4 = (t1l >>> 0) + (t2l >>> 0);
+      ah = (t1h + t2h + ((lo4 / TWO32) | 0)) | 0; al = lo4 | 0;
     }
-    h[0] = (h[0] + a) & M64; h[1] = (h[1] + b) & M64; h[2] = (h[2] + c) & M64; h[3] = (h[3] + d) & M64;
-    h[4] = (h[4] + e) & M64; h[5] = (h[5] + f) & M64; h[6] = (h[6] + g) & M64; h[7] = (h[7] + hh) & M64;
+    const sh = [ah, bh, ch, dh, eh, fh, gh, hh], sl = [al, bl, cl, dl, el, fl, gl, hl];
+    for (let i = 0; i < 8; i++) {
+      const lo = (L[i] >>> 0) + (sl[i] >>> 0);
+      H[i] = (H[i] + sh[i] + ((lo / TWO32) | 0)) | 0;
+      L[i] = lo | 0;
+    }
   }
   const out = new Uint8Array(64);
   const ov = new DataView(out.buffer);
-  for (let i = 0; i < 8; i++) ov.setBigUint64(i * 8, h[i], false);
+  for (let i = 0; i < 8; i++) { ov.setInt32(i * 8, H[i], false); ov.setInt32(i * 8 + 4, L[i], false); }
   return out;
 }
 

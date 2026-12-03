@@ -9,6 +9,19 @@ from .psbt import is_signed, extract_transaction, psbt_txid
 from .walletfile import account_path, unlock_vault
 
 GAP = {0: 20, 1: 10}
+
+
+def _slim_tx(t):
+    """Only the transaction fields Fidelock uses (servers also send scripts as text,
+    signatures, sizes and more), so the cached history stays small."""
+    st = t.get("status") or {}
+    return {"txid": t["txid"], "fee": t.get("fee", 0), "weight": t.get("weight"),
+            "status": {"confirmed": bool(st.get("confirmed")), "block_time": st.get("block_time")},
+            "vin": [{"txid": v.get("txid"), "vout": v.get("vout"), "sequence": v.get("sequence"),
+                     "prevout": {"scriptpubkey_address": v["prevout"].get("scriptpubkey_address"), "value": v["prevout"].get("value")}
+                     if v.get("prevout") else None} for v in t.get("vin", [])],
+            "vout": [{"scriptpubkey": o.get("scriptpubkey"), "scriptpubkey_address": o.get("scriptpubkey_address"), "value": o.get("value")}
+                     for o in t.get("vout", [])]}
 QUICK = {0: 3, 1: 2}
 
 
@@ -62,10 +75,13 @@ class Engine:
             return self.vault
         raise ValueError("unknown account")
 
-    def _scan_chain(self, acct, chain, seen, lookahead):
+    def _scan_chain(self, acct, chain, seen, lookahead, known_used=-1):
+        """known_used: the highest index found in use before. A quick scan always goes at
+        least that far, so coins after a run of unused addresses are never dropped."""
         index, gap, found = 0, 0, []
-        while gap < lookahead:
-            batch = [acct.key(chain, index + i) for i in range(min(5, lookahead - gap))]
+        while gap < lookahead or index <= known_used:
+            n = min(5, lookahead - gap) if gap < lookahead else min(5, known_used - index + 1)
+            batch = [acct.key(chain, index + i) for i in range(n)]
             infos = self.esplora.map(lambda k: self.esplora.address(k["address"]), batch)
             for k, info in zip(batch, infos):
                 cs, ms = info["chain_stats"], info["mempool_stats"]
@@ -86,7 +102,7 @@ class Engine:
             # Pending payments are always downloaded again: a payment replaced by a speed-up
             # or cancel leaves the address totals unchanged, so its signature alone cannot tell.
             if entry is None or entry["sig"] != sig or entry["pending"]:
-                txs = self.esplora.txs(k["address"])
+                txs = [_slim_tx(t) for t in self.esplora.txs(k["address"])]
                 entry = {"sig": sig, "utxos": self.esplora.utxos(k["address"]) if bal > 0 else [], "txs": txs,
                          "pending": any(not (t.get("status") or {}).get("confirmed") for t in txs)}
                 self.addr_cache[k["address"]] = entry
@@ -105,8 +121,8 @@ class Engine:
         quick = not full and self.last_sync > 0
         for chain in (0, 1):
             look = QUICK[chain] if quick else GAP[chain]
-            self._scan_chain(live, chain, seen, look)
-            self._scan_chain(vault, chain, seen, look)
+            self._scan_chain(live, chain, seen, look, self.live.used[chain])
+            self._scan_chain(vault, chain, seen, look, self.vault.used[chain])
         for a in (live, vault):
             for u in a.utxos:
                 if u["confirmed"]:
